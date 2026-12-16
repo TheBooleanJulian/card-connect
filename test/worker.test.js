@@ -436,3 +436,14 @@ test('/backfill_google is owner-only like every other command', async () => {
   assert.match(lastText(calls), /Not authorised/);
   assert.equal(google.length, 0);
 });
+
+test('/setup re-registers the webhook with callback_query updates, guarded by SETUP_TOKEN', async () => {
+  const { env, calls } = setup({ SETUP_TOKEN: 'setup-sekret' });
+  const denied = await worker.fetch(new Request('https://x/setup', { method: 'POST' }), env, { waitUntil() {} });
+  assert.equal(denied.status, 403);
+  const ok = await worker.fetch(new Request('https://x/setup', { method: 'POST', headers: { 'x-setup-token': 'setup-sekret' } }), env, { waitUntil() {} });
+  assert.equal(ok.status, 200);
+  const setWebhook = calls.find((c) => c.method === 'setWebhook');
+  assert.deepEqual(setWebhook.body.allowed_updates, ['message', 'callback_query']);
+  assert.equal(setWebhook.body.secret_token, env.WEBHOOK_SECRET);
+});
