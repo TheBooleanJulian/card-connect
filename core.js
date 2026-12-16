@@ -117,6 +117,12 @@ export function formatCardSummary(card) {
   return lines.join('\n');
 }
 
+// Google Contacts web link for a saved person: resourceName "people/c123" -> contacts.google.com/person/c123
+export function googleContactUrl(resourceName) {
+  const id = String(resourceName || '').replace(/^people\//, '');
+  return id ? `https://contacts.google.com/person/${id}` : null;
+}
+
 const painPoints = (contact) =>
   (contact.intel?.pain_points || []).filter((p) => p && typeof p === 'object' && p.pain);
 
@@ -127,6 +133,8 @@ export function formatContact(contact, now = new Date()) {
     if (contact[key]) lines.push(`📝 <b>${label}:</b> ${esc(contact[key])}`);
   }
   if (contact.is_vip) lines.push('🌟 VIP');
+  const gUrl = googleContactUrl(contact.google_resource_name);
+  if (gUrl) lines.push(`👤 <a href="${esc(gUrl)}">Open in Contacts</a>`);
 
   const stage = contact.stage || 'new';
   lines.push('', `📊 Stage: ${STAGE_LABEL[stage] || esc(stage)}`);
