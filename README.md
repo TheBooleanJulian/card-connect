@@ -11,6 +11,8 @@
 
 </div>
 
+> **Deploys:** pushes to `master` auto-deploy to Cloudflare Workers via Workers Builds (build: installs `thebooleanjulian-bot-core`; deploy: `wrangler deploy`). Verify with `/healthz` — `google: ok` means the Google Contacts link is live.
+
 ---
 
 ## What it does
