@@ -290,7 +290,7 @@ async function onSave(env, cb, pid) {
       where = "Saved to Google Contacts and the bot's CRM.";
     } catch (err) {
       log.error('google contact failed', { error: err.message });
-      where = "Saved to the bot's CRM. ⚠️ Google Contacts refused it — the linked account may need re-authorising.";
+      where = `Saved to the bot's CRM. ⚠️ Google Contacts refused it: ${String(err.message).slice(0, 160)} — run /backfill_google to retry.`;
     }
   }
 
@@ -463,7 +463,7 @@ async function backfillGoogle(env, chatId) {
   if (!pending.length) {
     return send(env, chatId, `✅ Nothing to backfill — all ${skipped} contact${skipped === 1 ? '' : 's'} in this chat ${skipped === 1 ? 'is' : 'are'} already in Google Contacts.`);
   }
-  let pushed = 0, failed = 0;
+  let pushed = 0, failed = 0, firstError = '';
   for (const contact of pending) {
     try {
       const resourceName = await createContact(env, contact);
@@ -472,12 +472,13 @@ async function backfillGoogle(env, chatId) {
       pushed++;
     } catch (err) {
       log.error('google backfill failed', { contact: contact.id, error: err.message });
+      if (!firstError) firstError = String(err.message).slice(0, 160);
       failed++;
     }
   }
   return send(env, chatId,
     `📇 Google backfill done: ${pushed} pushed, ${failed} failed, ${skipped} skipped (already in Google Contacts).` +
-    (failed ? '\nFailed contacts stay unlinked — fix the cause (often a stale Google authorisation) and run /backfill_google again; linked contacts are never pushed twice.' : ''));
+    (failed ? `\nFirst failure: ${firstError}\nFailed contacts stay unlinked — fix the cause and run /backfill_google again; linked contacts are never pushed twice.` : ''));
 }
 
 async function onCommand(env, msg, cmd) {
