@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  coerceJson, contactContext, contactKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder,
+  coerceJson, contactContext, contactKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder, googleContactUrl,
   intelContext, normaliseCard, parseJson, parseSearchResults, whatsappLink
 } from '../core.js';
 import { personBody } from '../google.js';
@@ -13,6 +13,15 @@ test('coerceJson parses jsonb strings, passes values through', () => {
   assert.deepEqual(coerceJson(['a']), ['a']);
   assert.equal(coerceJson(null), null);
   assert.equal(coerceJson('not json'), 'not json');
+});
+
+test('googleContactUrl builds the Contacts web link from a resourceName', () => {
+  assert.equal(googleContactUrl('people/c123456789'), 'https://contacts.google.com/person/c123456789');
+  assert.equal(googleContactUrl('c123'), 'https://contacts.google.com/person/c123');
+  assert.equal(googleContactUrl(null), null);
+  assert.equal(googleContactUrl(''), null);
+  const out = formatContact({ id: 7, full_name: 'Tan', google_resource_name: 'people/c42' }, NOW);
+  assert.ok(out.includes('<a href="https://contacts.google.com/person/c42">Open in Contacts</a>'));
 });
 
 test('formatCardSummary never iterates a jsonb string character by character', () => {

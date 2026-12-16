@@ -19,7 +19,7 @@ import { checkLink, createContact, isLinked } from './google.js';
 import { DRAFTS, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
-  coerceJson, contactContext, contactKeyboard, contactLines, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel,
+  coerceJson, contactContext, contactKeyboard, contactLines, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl,
   formatPipeline, formatReminder, intelContext, normaliseCard, parseJson, parseSearchResults, searchQuery, whatsappLink
 } from './core.js';
 
@@ -297,9 +297,11 @@ async function onSave(env, cb, pid) {
 
   const contact = await store.save(env, chatId, card, resourceName);
   const wa = (card.phones || []).map((p) => whatsappLink(p, card.full_name)).find(Boolean);
+  const gUrl = googleContactUrl(resourceName);
   await edit(env, cb,
     `✅ <b>${esc(card.full_name)}</b> — ${where}\n\n` +
-    (wa ? `💬 <a href="${esc(wa)}">Tap to send a WhatsApp hi</a>` : '<i>No usable phone number found for a WhatsApp link.</i>'), HTML);
+    (wa ? `💬 <a href="${esc(wa)}">Tap to send a WhatsApp hi</a>` : '<i>No usable phone number found for a WhatsApp link.</i>') +
+    (gUrl ? `\n👤 <a href="${esc(gUrl)}">Open in Contacts</a>` : ''), HTML);
   await sendContact(env, chatId, contact);
 
   // Saving the next card of a stack restarts the questions for that card.
