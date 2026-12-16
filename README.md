@@ -4,14 +4,12 @@
 
 **A Telegram bot that turns a name-card photo into a saved contact, a ready-to-send WhatsApp greeting, background intel and a follow-up pipeline.**
 
-![Version](https://img.shields.io/badge/version-1.0.0-00e5ff)
+![Version](https://img.shields.io/badge/version-1.1.0-00e5ff)
 ![Cloudflare Workers](https://img.shields.io/badge/-Cloudflare%20Workers-F38020?logo=cloudflare&logoColor=white)
 ![Telegram](https://img.shields.io/badge/-Telegram-26A5E4?logo=telegram&logoColor=white)
 ![License](https://img.shields.io/badge/license-AGPLv3%20%2B%20Commercial-00e5ff.svg)
 
 </div>
-
-> **Deploys:** pushes to `master` auto-deploy to Cloudflare Workers via Workers Builds (build: installs `thebooleanjulian-bot-core`; deploy: `wrangler deploy`). Verify with `/healthz` — `google: ok` means the Google Contacts link is live.
 
 ---
 
@@ -25,6 +23,21 @@ Send or forward a photo of a business/name card and Card Connect will:
 4. Hand back a `wa.me` click-to-chat link with a starter greeting pre-filled — you tap it to actually send
 5. Research the person: current positions, three likely pain points with how you could help, and a suggested opener
 6. Walk you through a post-event follow-up cadence and track the contact through a sales pipeline, reminding you when each follow-up is due — all as copy-and-send text, never sent automatically
+
+**Double-sided cards:** after the front is read, tap **🔄 Add back side** and send the back — the two reads merge (front wins, back fills gaps, phones/emails unioned). A back with no name on it is normal and handled.
+
+**One-tap actions:** save confirmations carry **👤 Open in Contacts** (straight to the Google Contact) and **📋 Copy greeting**; drafts and intel openers render in tap-to-copy blocks with copy buttons. `/list` and `/search` results are tappable name buttons that open the full contact card.
+
+### Who it's for
+
+Networkers, BNI members, salespeople, founders and photographers who collect cards at events and lose the follow-up afterwards. Card Connect is the system its author uses at his own networking events: photograph the card, confirm, and the greeting, intel and Day 0/3/7 follow-ups are drafted for you to send. Pair it with a follow-up cadence and no card goes cold.
+
+### Try the workflow
+
+1. Photograph a card (front, then back if printed) and send it to the bot
+2. Confirm the read — the contact lands in Google Contacts and the bot's CRM
+3. Tap the greeting link or copy button and send your first message within the hour
+4. Answer the two quick notes questions; Day 3 and Day 14 drafts arrive on schedule
 
 ### The follow-up cadence
 
@@ -159,6 +172,9 @@ card-connect/
 - [x] Contact research: positions, likely pain points, suggested opener
 - [x] Sales pipeline with stage-based follow-up reminders, snooze, notes, search
 - [x] Allow-list of Telegram users
+- [x] Double-sided card merging (front + back reads combined)
+- [x] Open-in-Contacts links, copy-to-clipboard buttons, tappable contact lists
+- [x] Health endpoint with Google-link verification
 
 **Planned**
 
@@ -168,6 +184,7 @@ card-connect/
 
 ## Changelog
 
+- **v1.1.0** — *2026-12-16* — Double-sided cards (🔄 Add back side, merged reads), 👤 Open in Contacts links on saves and contact cards, 📋 copy buttons and tap-to-copy blocks for greetings/drafts/openers, tappable `/list` and `/search` results, `/delete` replies link to the untouched Google entry. 51/51 tests. Field-proven at a live networking event the same week: 12 contacts saved from real cards
 - **v1.0.0** — *2026-11-14* — Rewritten as a Cloudflare Worker (webhook, daily Cron Trigger, Postgres via Hyperdrive, thebooleanjulian-bot-core). The gateway is reached over a service binding, so the bot holds no model key. Pending cards and the notes conversation are stored in Postgres. New 🔍 Intel button to re-run research. The Python polling bot (v0.3.0) is in git history
 - **v0.3.0** — *2026-11-14* — Merged in the separate "Namecard CRM Bot" build (card-ocr): sales pipeline with stage buttons, daily follow-up reminders, snooze, notes, `/pipeline` `/followups` `/list` `/search` `/show` `/delete`, contact research, user allow-list. All model calls go through the thebooleanjulian-llm gateway. Day-3 / day-14 drafts are scheduled in the database instead of in-memory jobs, which did not survive a restart. Google Contacts is now optional
 - **v0.2.0** — *2026-08-23* — Post-event follow-up cadence: meeting notes capture (topic/request/voice memo), VIP path with 3-2-1 handwritten-note drafts, LLM-drafted first-touch/LinkedIn-comment/second-touch messages, day-3 and day-14 reminders
