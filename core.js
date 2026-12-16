@@ -93,12 +93,24 @@ function ago(date, now) {
 
 export const roleLine = (c) => [c.title, c.organization].filter(Boolean).join(' — ');
 
+// The DB driver can hand jsonb back as a JSON string rather than a parsed value; coerce before use.
+// A string iterated as a list prints one character per line ("📞 [" / "📞 ]"), and a string card loses every field.
+export function coerceJson(value) {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
+const asList = (v) => {
+  const parsed = coerceJson(v);
+  return Array.isArray(parsed) ? parsed : [];
+};
+
 // What was read off the card, shown before anything is saved.
 export function formatCardSummary(card) {
   const lines = [`📇 <b>${esc(card.full_name || 'Unknown name')}</b>`];
   if (roleLine(card)) lines.push(esc(roleLine(card)));
-  for (const p of card.phones || []) lines.push(`📞 ${esc(p)}`);
-  for (const e of card.emails || []) lines.push(`✉️ ${esc(e)}`);
+  for (const p of asList(card.phones)) lines.push(`📞 ${esc(p)}`);
+  for (const e of asList(card.emails)) lines.push(`✉️ ${esc(e)}`);
   if (card.website) lines.push(`🌐 ${esc(card.website)}`);
   if (card.address) lines.push(`📍 ${esc(card.address)}`);
   if (card.linkedin) lines.push(`🔗 ${esc(card.linkedin)}`);
