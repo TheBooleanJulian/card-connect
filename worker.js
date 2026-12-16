@@ -19,7 +19,7 @@ import { checkLink, createContact, isLinked } from './google.js';
 import { DRAFTS, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
-  coerceJson, contactContext, contactKeyboard, contactLines, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl,
+  codeBlock, coerceJson, contactContext, contactKeyboard, contactLines, copyKeyboard, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl, greetingText,
   formatPipeline, formatReminder, intelContext, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, searchQuery, whatsappLink
 } from './core.js';
 
@@ -352,7 +352,8 @@ async function onSave(env, cb, pid) {
   await edit(env, cb,
     `✅ <b>${esc(card.full_name)}</b> — ${where}\n\n` +
     (wa ? `💬 <a href="${esc(wa)}">Tap to send a WhatsApp hi</a>` : '<i>No usable phone number found for a WhatsApp link.</i>') +
-    (gUrl ? `\n👤 <a href="${esc(gUrl)}">Open in Contacts</a>` : ''), HTML);
+    (gUrl ? `\n👤 <a href="${esc(gUrl)}">Open in Contacts</a>` : ''),
+    { ...HTML, reply_markup: wa ? copyKeyboard(greetingText(card.full_name), '📋 Copy greeting') : undefined });
   await sendContact(env, chatId, contact);
 
   // Saving the next card of a stack restarts the questions for that card.
@@ -383,21 +384,24 @@ async function sendIntel(env, chatId, contact) {
 
 async function sendFirstDraft(env, chatId, contact) {
   const name = esc(contact.full_name || 'them');
-  let text;
+  let text, copyText = null;
   try {
     if (contact.is_vip) {
       const [note, ask] = await Promise.all([draft(env, 'vip', contact), draft(env, 'secondMeeting', contact)]);
       text = `🌟 <b>VIP path for ${name}</b>\n\n` +
         'Skip email — send this as a handwritten note or a LinkedIn voice-note script (3-2-1 rule):\n\n' +
-        `${esc(note)}\n\nWhen you're ready to ask for a second meeting, use something like:\n\n${esc(ask)}`;
+        `${codeBlock(note)}\n\nWhen you're ready to ask for a second meeting, use something like:\n\n${codeBlock(ask)}`;
+      copyText = note;
     } else {
-      text = `📧 <b>Follow-up draft for ${name}</b> (send within 24h):\n\n${esc(await draft(env, 'first', contact))}`;
+      const body = await draft(env, 'first', contact);
+      text = `📧 <b>Follow-up draft for ${name}</b> (send within 24h):\n\n${codeBlock(body)}`;
+      copyText = body;
     }
   } catch (err) {
     log.error('first draft failed', { contact: contact.id, error: err.message });
     text = "Saved your notes, but couldn't draft the follow-up message right now.";
   }
-  return send(env, chatId, text, HTML);
+  return send(env, chatId, text, { ...HTML, reply_markup: copyText ? copyKeyboard(copyText) : undefined });
 }
 
 // The questions after a save, one step per message: topic -> request -> voice -> vip (buttons).
@@ -462,18 +466,20 @@ async function sendNudge(env, contact, kind) {
   const stage = contact.stage || 'new';
   if (kind === 'linkedin') {
     if (ACTIVE_STAGES.includes(stage)) {
+      const body = await draft(env, 'linkedin', contact);
       await send(env, contact.chat_id,
         `👀 <b>Day ${LINKEDIN_NUDGE_DAYS} nudge — ${name}</b>\n\n` +
         'Visit their LinkedIn, watch/read a recent post first, then comment something like:\n\n' +
-        esc(await draft(env, 'linkedin', contact)), HTML);
+        codeBlock(body), { ...HTML, reply_markup: copyKeyboard(body) });
     }
     return store.clearLinkedin(env, contact.id);
   }
   if (SECOND_TOUCH_STAGES.includes(stage)) {
+    const body = await draft(env, 'secondTouch', contact);
     await send(env, contact.chat_id,
       `🔁 <b>Day ${SECOND_TOUCH_DAYS} check-in — ${name}</b>\n\n` +
       'No reply yet? Send this instead of "just circling back":\n\n' +
-      esc(await draft(env, 'secondTouch', contact)), HTML);
+      codeBlock(body), { ...HTML, reply_markup: copyKeyboard(body) });
   }
   return store.clearSecondTouch(env, contact.id);
 }
