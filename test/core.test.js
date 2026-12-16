@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  coerceJson, contactContext, contactKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder, googleContactUrl,
+  codeBlock, coerceJson, contactContext, contactKeyboard, copyButton, copyKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder, googleContactUrl, greetingText,
   intelContext, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, whatsappLink
 } from '../core.js';
 import { personBody } from '../google.js';
@@ -29,6 +29,17 @@ test('mergeCardSides: front wins, back fills gaps, lists union', () => {
     full_name: 'Tan Wei Ming', organization: 'Acme', title: 'Director',
     phones: ['+65 9123 4567', '+65 6123 4567'], emails: ['tan@acme.sg', 'sales@acme.sg'], website: 'acme.sg'
   });
+});
+
+test('copy helpers: button within Telegram 256-char cap, code block escapes', () => {
+  assert.deepEqual(copyButton('Hi Tan!'), { text: '📋 Copy message', copy_text: { text: 'Hi Tan!' } });
+  assert.equal(copyButton('x'.repeat(257)), null);
+  assert.equal(copyButton(''), null);
+  assert.deepEqual(copyKeyboard('hello'), { inline_keyboard: [[{ text: '📋 Copy message', copy_text: { text: 'hello' } }]] });
+  assert.equal(copyKeyboard('x'.repeat(300)), undefined);
+  assert.equal(codeBlock('a <b> & "c"'), '<pre>a &lt;b&gt; &amp; &quot;c&quot;</pre>');
+  assert.equal(greetingText('Tan Wei Ming'), 'Hi Tan, great meeting you — this is Julian!');
+  assert.equal(greetingText(''), 'Hi, great meeting you!');
 });
 
 test('googleContactUrl builds the Contacts web link from a resourceName', () => {

@@ -202,7 +202,7 @@ export function formatReminder(contact, now = new Date()) {
     lines.push('', `🎯 <b>${esc(top.pain)}</b>`);
     if (top.opportunity) lines.push(`💡 ${esc(top.opportunity)}`);
   }
-  if (contact.followup_opener) lines.push('', '✉️ <b>Suggested opener</b>', `<i>${esc(contact.followup_opener)}</i>`);
+  if (contact.followup_opener) lines.push('', '✉️ <b>Suggested opener</b> (tap to copy)', codeBlock(contact.followup_opener));
   return lines.join('\n');
 }
 
@@ -234,13 +234,29 @@ export const contactLines = (contacts) =>
     `• <b>${esc(c.full_name || 'Unknown')}</b>${c.organization ? ` — ${esc(c.organization)}` : ''} ${STAGE_LABEL[c.stage] || ''} <code>${esc(c.id)}</code>`);
 
 // wa.me click-to-chat link with a greeting pre-filled, or null when the number is too short to be real.
+export function greetingText(name) {
+  const first = String(name || '').trim().split(/\s+/)[0];
+  return first ? `Hi ${first}, great meeting you — this is Julian!` : 'Hi, great meeting you!';
+}
+
 export function whatsappLink(phone, name) {
   const digits = String(phone || '').replace(/\D/g, '');
   if (digits.length < 8) return null;
-  const first = String(name || '').trim().split(/\s+/)[0];
-  const greeting = first ? `Hi ${first}, great meeting you — this is Julian!` : 'Hi, great meeting you!';
-  return `https://wa.me/${digits}?text=${encodeURIComponent(greeting)}`;
+  return `https://wa.me/${digits}?text=${encodeURIComponent(greetingText(name))}`;
 }
+
+// Telegram copy-to-clipboard: an inline button with copy_text (Bot API caps it at 256 chars),
+// plus a <pre> block so longer drafts still copy cleanly with a tap/long-press.
+export const COPY_TEXT_MAX = 256;
+export function copyButton(text, label = '📋 Copy message') {
+  const t = String(text || '');
+  return t && t.length <= COPY_TEXT_MAX ? { text: label, copy_text: { text: t } } : null;
+}
+export function copyKeyboard(text, label) {
+  const btn = copyButton(text, label);
+  return btn ? { inline_keyboard: [[btn]] } : undefined;
+}
+export const codeBlock = (text) => `<pre>${esc(text)}</pre>`;
 
 // Stage buttons (current one ticked) + notes / intel / snooze / delete.
 export function contactKeyboard(id, stage) {
