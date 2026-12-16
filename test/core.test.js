@@ -2,10 +2,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  contactContext, contactKeyboard, describeDue, finaliseIntel, formatContact, formatIntel, formatPipeline, formatReminder,
+  coerceJson, contactContext, contactKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder,
   intelContext, normaliseCard, parseJson, parseSearchResults, whatsappLink
 } from '../core.js';
 import { personBody } from '../google.js';
+
+test('coerceJson parses jsonb strings, passes values through', () => {
+  assert.deepEqual(coerceJson('["+6591234567"]'), ['+6591234567']);
+  assert.deepEqual(coerceJson('{"full_name":"Tan"}'), { full_name: 'Tan' });
+  assert.deepEqual(coerceJson(['a']), ['a']);
+  assert.equal(coerceJson(null), null);
+  assert.equal(coerceJson('not json'), 'not json');
+});
+
+test('formatCardSummary never iterates a jsonb string character by character', () => {
+  const out = formatCardSummary({ full_name: 'Tan Wei Ming', phones: '[]', emails: '["a@b.sg"]' });
+  assert.ok(!out.includes('📞 ['));
+  assert.ok(out.includes('✉️ a@b.sg'));
+});
 
 const NOW = new Date('2026-11-14T01:00:00Z');
 const days = (n) => new Date(NOW.getTime() + n * 86400000);

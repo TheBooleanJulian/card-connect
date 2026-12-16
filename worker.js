@@ -19,7 +19,7 @@ import { checkLink, createContact, isLinked } from './google.js';
 import { DRAFTS, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
-  contactContext, contactKeyboard, contactLines, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel,
+  coerceJson, contactContext, contactKeyboard, contactLines, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel,
   formatPipeline, formatReminder, intelContext, normaliseCard, parseJson, parseSearchResults, searchQuery, whatsappLink
 } from './core.js';
 
@@ -119,7 +119,8 @@ async function research(env, contact) {
 
 // ── storage (schema card_connect) ──────────────────────────────────────────
 const q = (env, fn) => withDb(env, null, fn);
-const row = (r) => (r ? { ...r, id: Number(r.id) } : null); // bigint arrives as a string
+// bigint arrives as a string, and jsonb can arrive as a JSON string too — coerce both at the boundary.
+const row = (r) => (r ? { ...r, id: Number(r.id), phones: coerceJson(r.phones), emails: coerceJson(r.emails), intel: coerceJson(r.intel) } : null);
 const one = async (p) => row((await p)[0]);
 const many = async (p) => (await p).map(row);
 const jsonb = (v) => (v == null ? null : JSON.stringify(v));
@@ -196,8 +197,8 @@ const store = {
 
   putPending: (env, pid, chatId, card) => q(env, (sql) => sql`
     insert into card_connect.pending (pid, chat_id, card) values (${pid}, ${String(chatId)}, ${jsonb(card)}::jsonb)`),
-  takePending: async (env, pid, chatId) => (await q(env, (sql) => sql`
-    delete from card_connect.pending where pid = ${pid} and chat_id = ${String(chatId)} returning card`))[0]?.card ?? null,
+  takePending: async (env, pid, chatId) => coerceJson((await q(env, (sql) => sql`
+    delete from card_connect.pending where pid = ${pid} and chat_id = ${String(chatId)} returning card`))[0]?.card ?? null),
   clearPending: (env, chatId) => q(env, (sql) => sql`delete from card_connect.pending where chat_id = ${String(chatId)}`),
 
   setConv: (env, chatId, contactId, step) => q(env, (sql) => sql`
