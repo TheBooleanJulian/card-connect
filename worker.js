@@ -650,6 +650,23 @@ export default {
           ['/backfill_google', 'Push unlinked contacts to Google Contacts']]
       });
     }
+    if (pathname === '/setup' && (request.method === 'POST' || request.method === 'GET')) {
+      // Webhook (re)registration, guarded by the SETUP_TOKEN secret. allowed_updates must include
+      // callback_query or the Save/Discard buttons silently do nothing (the 16 Dec 2026 outage:
+      // the webhook had been registered without it, so taps never reached the Worker).
+      const given = request.headers.get('x-setup-token') || '';
+      if (!env.SETUP_TOKEN || given !== env.SETUP_TOKEN) return new Response('forbidden', { status: 403 });
+      if (request.method === 'GET') {
+        return Response.json({ ok: true, webhook: await api(env, 'getWebhookInfo') });
+      }
+      const origin = new URL(request.url).origin;
+      const result = await api(env, 'setWebhook', {
+        url: `${origin}/webhook`,
+        secret_token: env.WEBHOOK_SECRET,
+        allowed_updates: ['message', 'callback_query']
+      });
+      return Response.json({ ok: true, result, webhook: await api(env, 'getWebhookInfo') });
+    }
     if (pathname === '/webhook' && request.method === 'POST') {
       if (!verifyWebhook(request, env)) return new Response('forbidden', { status: 403 });
       const update = await request.json().catch(() => null);
