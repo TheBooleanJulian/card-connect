@@ -196,6 +196,8 @@ test('with a Google account linked and a search key: contact goes to Google, Lin
   assert.match(llm.find((l) => l.useCase === 'card-intel').body.messages[1].content, /CTO at Acme since 2020/);
   assert.ok(sent(calls).some((t) => t.includes('Saved to Google Contacts')));
   assert.ok(sent(calls).some((t) => t.includes('href="https://sg.linkedin.com/in/tanweiming"')));
+  await post(env, text(`/delete ${c.id}`));
+  assert.match(lastText(calls), /<a href="https:\/\/contacts\.google\.com\/person\/c1">Open in Contacts<\/a>/);
 });
 
 test('VIP path drafts a note and a second-meeting ask; intel failure is reported and can be retried', async () => {
@@ -285,6 +287,7 @@ test('/pipeline, /list, /search, /show, /delete', async () => {
   assert.match(lastText(calls), /Usage: \/show/);
   await post(env, text(`/delete ${id}`));
   assert.match(lastText(calls), /deleted/);
+  assert.match(lastText(calls), /No Google Contact was saved/);
   await post(env, text(`/delete ${id}`));
   assert.match(lastText(calls), /No contact with that id/);
 });

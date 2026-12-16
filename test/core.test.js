@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   coerceJson, contactContext, contactKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder, googleContactUrl,
-  intelContext, normaliseCard, parseJson, parseSearchResults, whatsappLink
+  intelContext, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, whatsappLink
 } from '../core.js';
 import { personBody } from '../google.js';
 
@@ -13,6 +13,22 @@ test('coerceJson parses jsonb strings, passes values through', () => {
   assert.deepEqual(coerceJson(['a']), ['a']);
   assert.equal(coerceJson(null), null);
   assert.equal(coerceJson('not json'), 'not json');
+});
+
+test('normaliseSide accepts a nameless back side, rejects empties', () => {
+  assert.deepEqual(normaliseSide({ phones: ['+65 6123 4567'], website: 'acme.sg' }), { phones: ['+65 6123 4567'], website: 'acme.sg' });
+  assert.equal(normaliseSide({ error: 'NOT_A_NAMECARD' }), null);
+  assert.equal(normaliseSide({}), null);
+  assert.equal(normaliseSide({ phones: [] }), null);
+});
+
+test('mergeCardSides: front wins, back fills gaps, lists union', () => {
+  const front = { full_name: 'Tan Wei Ming', organization: 'Acme', phones: ['+65 9123 4567'], emails: ['tan@acme.sg'] };
+  const back = { full_name: 'Wei Ming Tan', title: 'Director', phones: ['+65 9123 4567', '+65 6123 4567'], emails: ['TAN@acme.sg', 'sales@acme.sg'], website: 'acme.sg' };
+  assert.deepEqual(mergeCardSides(front, back), {
+    full_name: 'Tan Wei Ming', organization: 'Acme', title: 'Director',
+    phones: ['+65 9123 4567', '+65 6123 4567'], emails: ['tan@acme.sg', 'sales@acme.sg'], website: 'acme.sg'
+  });
 });
 
 test('googleContactUrl builds the Contacts web link from a resourceName', () => {

@@ -20,7 +20,7 @@ import { DRAFTS, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
   coerceJson, contactContext, contactKeyboard, contactLines, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl,
-  formatPipeline, formatReminder, intelContext, normaliseCard, parseJson, parseSearchResults, searchQuery, whatsappLink
+  formatPipeline, formatReminder, intelContext, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, searchQuery, whatsappLink
 } from './core.js';
 
 const SERVICE = 'card-connect';
@@ -87,6 +87,15 @@ async function extractCard(env, dataUrl) {
     { role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl } }, { type: 'text', text: 'Extract the contact details from this name card.' }] }
   ], { maxTokens: 1024 });
   return normaliseCard(parseJson(reply)); // null = not a name card
+}
+
+// A card's back side: same read, but no name required — backs often carry only contact details or a QR-side blurb.
+async function extractSide(env, dataUrl) {
+  const reply = await llm(env, 'card-extract', [
+    { role: 'system', content: EXTRACT_SYSTEM },
+    { role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl } }, { type: 'text', text: 'Extract the contact details from this side of a name card.' }] }
+  ], { maxTokens: 1024 });
+  return normaliseSide(parseJson(reply)); // null = nothing usable on this side
 }
 
 // One Google search via Serper.dev, only when SERPER_API_KEY is set. LinkedIn itself is never fetched.
@@ -162,7 +171,7 @@ const store = {
   snooze: (env, id) => q(env, (sql) => sql`
     update card_connect.contacts set next_followup_at = now() + ${SNOOZE_DAYS}::int * interval '1 day' where id = ${id}`),
   remove: async (env, id, chatId) => (await q(env, (sql) => sql`
-    delete from card_connect.contacts where id = ${id} and chat_id = ${String(chatId)} returning id`)).length > 0,
+    delete from card_connect.contacts where id = ${id} and chat_id = ${String(chatId)} returning id, google_resource_name`))[0] ?? null,
   list: (env, chatId) => many(q(env, (sql) => sql`
     select * from card_connect.contacts where chat_id = ${String(chatId)} order by id desc limit 10`)),
   search: (env, chatId, text) => {
@@ -200,6 +209,18 @@ const store = {
   takePending: async (env, pid, chatId) => coerceJson((await q(env, (sql) => sql`
     delete from card_connect.pending where pid = ${pid} and chat_id = ${String(chatId)} returning card`))[0]?.card ?? null),
   clearPending: (env, chatId) => q(env, (sql) => sql`delete from card_connect.pending where chat_id = ${String(chatId)}`),
+  getPending: async (env, pid, chatId) => coerceJson((await q(env, (sql) => sql`
+    select card from card_connect.pending where pid = ${pid} and chat_id = ${String(chatId)}`))[0]?.card ?? null),
+  updatePending: (env, pid, chatId, card) => q(env, (sql) => sql`
+    update card_connect.pending set card = ${jsonb(card)}::jsonb where pid = ${pid} and chat_id = ${String(chatId)}`),
+  // The pending card whose owner tapped "Add back side" (flag lives in the card JSON; no schema change needed).
+  awaitingBack: async (env, chatId) => {
+    const r = (await q(env, (sql) => sql`
+      select pid, card from card_connect.pending
+      where chat_id = ${String(chatId)} and coalesce((card->>'_awaiting_back')::boolean, false)
+      order by created_at desc limit 1`))[0];
+    return r ? { pid: r.pid, card: coerceJson(r.card) } : null;
+  },
 
   setConv: (env, chatId, contactId, step) => q(env, (sql) => sql`
     insert into card_connect.conversations (chat_id, contact_id, step) values (${String(chatId)}, ${contactId}, ${step})
@@ -243,6 +264,8 @@ async function fileDataUrl(env, fileId, mime = 'image/jpeg') {
 // ── card photo -> confirm ──────────────────────────────────────────────────
 async function onImage(env, msg) {
   const chatId = msg.chat.id;
+  const waiting = await store.awaitingBack(env, chatId);
+  if (waiting) return onBackImage(env, msg, waiting);
   let fileId, mime = 'image/jpeg';
   if (msg.photo?.length) {
     fileId = msg.photo[msg.photo.length - 1].file_id; // largest size; Telegram has already compressed it
@@ -271,10 +294,38 @@ async function onImage(env, msg) {
   const pid = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
   await store.putPending(env, pid, chatId, card);
   await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
-  return send(env, chatId, `Here's what I read:\n\n${formatCardSummary(card)}\n\nSave this contact?`, {
-    ...HTML,
-    reply_markup: { inline_keyboard: [[{ text: '✅ Save contact', callback_data: `save:${pid}` }, { text: '❌ Discard', callback_data: `discard:${pid}` }]] }
-  });
+  return send(env, chatId, `Here's what I read:\n\n${formatCardSummary(card)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(pid) });
+}
+
+const pendingKeyboard = (pid) => ({
+  inline_keyboard: [
+    [{ text: '✅ Save contact', callback_data: `save:${pid}` }, { text: '❌ Discard', callback_data: `discard:${pid}` }],
+    [{ text: '🔄 Add back side', callback_data: `back:${pid}` }]
+  ]
+});
+
+// The photo after "Add back side": read it leniently (backs may have no name) and merge into the pending card.
+async function onBackImage(env, msg, waiting) {
+  const chatId = msg.chat.id;
+  const fileId = msg.photo?.length ? msg.photo[msg.photo.length - 1].file_id : msg.document.file_id;
+  const mime = msg.photo?.length ? 'image/jpeg' : msg.document.mime_type;
+  const status = await send(env, chatId, 'Reading the back side... 🔍');
+  const done = (text) => api(env, 'editMessageText', { chat_id: chatId, message_id: status.message_id, text }).catch(() => {});
+
+  let side;
+  try {
+    side = await extractSide(env, await fileDataUrl(env, fileId, mime));
+  } catch (err) {
+    log.error('back-side extraction failed', { error: err.message });
+    return done("I couldn't read that side — try a clearer photo, or tap Save on the card above to keep just the front.");
+  }
+  if (!side) return done("I couldn't find contact details on that side — try a clearer photo, or tap Save on the card above to keep just the front.");
+
+  const merged = mergeCardSides(waiting.card, side);
+  delete merged._awaiting_back;
+  await store.updatePending(env, waiting.pid, chatId, merged);
+  await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+  return send(env, chatId, `Back side added 🔄 Here's the combined read:\n\n${formatCardSummary(merged)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(waiting.pid) });
 }
 
 // ── save -> intel -> meeting notes -> first draft ──────────────────────────
@@ -526,9 +577,15 @@ async function onCommand(env, msg, cmd) {
     case 'delete': {
       const id = idArg(cmd.args);
       if (id == null) return send(env, chatId, 'Usage: /delete <id>');
-      return send(env, chatId, (await store.remove(env, id, chatId))
-        ? `🗑 Contact ${id} deleted from the bot's CRM. (A Google Contact, if one was saved, is untouched.)`
-        : '❌ No contact with that id.');
+      const removed = await store.remove(env, id, chatId);
+      if (!removed) return send(env, chatId, '❌ No contact with that id.');
+      const gUrl = googleContactUrl(removed.google_resource_name);
+      return send(env, chatId,
+        `🗑 Contact ${id} deleted from the bot's CRM.` +
+        (gUrl
+          ? `\n👤 Its Google Contact is untouched — <a href="${esc(gUrl)}">Open in Contacts</a> to remove it there too.`
+          : ' (No Google Contact was saved for it.)'),
+        gUrl ? HTML : {});
     }
     case 'backfill_google':
       return backfillGoogle(env, chatId);
@@ -576,6 +633,13 @@ async function onCallback(env, cb) {
   const [action, arg, stage] = String(cb.data || '').split(':');
 
   if (action === 'save') { await answer(env, cb); return onSave(env, cb, arg); }
+  if (action === 'back') {
+    await answer(env, cb);
+    const card = await store.getPending(env, arg, chatId);
+    if (!card) return edit(env, cb, "This card's no longer pending — send a fresh photo to try again.");
+    await store.updatePending(env, arg, chatId, { ...card, _awaiting_back: true });
+    return edit(env, cb, `Here's what I read:\n\n${formatCardSummary(card)}\n\n📷 Send a photo of the back side and I'll merge it in — or tap Save to keep just the front.`, { ...HTML, reply_markup: pendingKeyboard(arg) });
+  }
   if (action === 'discard') {
     await answer(env, cb);
     return edit(env, cb, (await store.takePending(env, arg, chatId)) ? 'Discarded — nothing was saved.' : "This card's no longer pending — send a fresh photo to try again.");
@@ -599,9 +663,13 @@ async function onCallback(env, cb) {
     return answer(env, cb, `😴 Snoozed ${SNOOZE_DAYS} days`);
   }
   if (action === 'delete') {
-    await store.remove(env, id, chatId);
+    const removed = await store.remove(env, id, chatId);
     await answer(env, cb);
-    return edit(env, cb, "🗑 Contact deleted from the bot's CRM.");
+    const gUrl = googleContactUrl(removed?.google_resource_name);
+    return edit(env, cb,
+      "🗑 Contact deleted from the bot's CRM." +
+      (gUrl ? `\n👤 Its Google Contact is untouched — <a href="${esc(gUrl)}">Open in Contacts</a> to remove it there too.` : ''),
+      gUrl ? HTML : {});
   }
   if (action === 'note') {
     await store.setConv(env, chatId, id, 'note');
