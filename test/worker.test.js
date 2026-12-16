@@ -32,7 +32,7 @@ function setup(overrides = {}) {
   const calls = [];
   const llm = [];
   const google = [];
-  const state = { extract: JSON.stringify(CARD), failIntel: false, serper: null };
+  const state = { extract: JSON.stringify(CARD), failIntel: false, serper: null, failGoogleToken: false, failGoogleCreate: false };
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.includes('api.telegram.org/file/')) return new Response(new Uint8Array([0xff, 0xd8, 0xff]));
@@ -43,8 +43,14 @@ function setup(overrides = {}) {
       return Response.json({ ok: true, result: { message_id: 100 + calls.length } });
     }
     if (u.includes('google.serper.dev')) return Response.json(state.serper || {});
-    if (u.includes('oauth2.googleapis.com')) return Response.json({ access_token: 'tok' });
-    if (u.includes('people.googleapis.com')) { google.push(JSON.parse(init.body)); return Response.json({ resourceName: 'people/c1' }); }
+    if (u.includes('oauth2.googleapis.com')) {
+      return state.failGoogleToken ? Response.json({ error: 'invalid_grant' }, { status: 400 }) : Response.json({ access_token: 'tok' });
+    }
+    if (u.includes('people.googleapis.com')) {
+      if (state.failGoogleCreate) return Response.json({ error: { message: 'backend error' } }, { status: 500 });
+      google.push(JSON.parse(init.body));
+      return Response.json({ resourceName: 'people/c1' });
+    }
     throw new Error(`unexpected fetch ${u}`);
   };
   const env = {
@@ -345,4 +351,88 @@ test('/healthz passes with Postgres and the gateway binding, fails without the b
   assert.equal((await worker.fetch(new Request('https://x/healthz'), { ...env, LLM: undefined }, { waitUntil() {} })).status, 500);
   const page = await worker.fetch(new Request('https://x/'), env, { waitUntil() {} });
   assert.match(await page.text(), /Card Connect/);
+});
+
+const healthzBody = async (env) => {
+  const res = await worker.fetch(new Request('https://x/healthz'), env, { waitUntil() {} });
+  return { status: res.status, body: await res.json() };
+};
+const GOOGLE_ENV = { GOOGLE_TOKEN_JSON: JSON.stringify({ client_id: 'c', client_secret: 's', refresh_token: 'r' }) };
+
+test('/healthz reports an unlinked Google distinctly without failing health', async () => {
+  const { env } = setup();
+  const { status, body } = await healthzBody(env);
+  assert.equal(status, 200);
+  assert.equal(body.status, 'pass');
+  assert.equal(body.google, 'not linked');
+  assert.equal(body.checks.google, undefined);
+});
+
+test('/healthz google check is ok when the refresh succeeds', async () => {
+  const { env } = setup(GOOGLE_ENV);
+  const { status, body } = await healthzBody(env);
+  assert.equal(status, 200);
+  assert.equal(body.checks.google, 'ok');
+  assert.equal(body.google, undefined);
+});
+
+test('/healthz fails when Google is linked but the refresh is rejected', async () => {
+  const { env, state } = setup(GOOGLE_ENV);
+  state.failGoogleToken = true;
+  const { status, body } = await healthzBody(env);
+  assert.equal(status, 500);
+  assert.equal(body.status, 'fail');
+  assert.match(body.checks.google, /^FAIL: Google token refresh failed: 400 invalid_grant$/);
+});
+
+test('/backfill_google explains itself while Google is unlinked', async () => {
+  const { env, calls } = setup();
+  await saveCard(env);
+  await post(env, text('/backfill_google'));
+  assert.match(lastText(calls), /isn't linked yet/);
+  assert.equal((await rows('select google_resource_name from card_connect.contacts'))[0].google_resource_name, null);
+});
+
+test('/backfill_google pushes unlinked contacts once, writes back resource names, and is safe to re-run', async () => {
+  const unlinked = setup();
+  await saveCard(unlinked.env);
+  await saveCard(unlinked.env);
+  assert.equal((await rows('select 1 from card_connect.contacts where google_resource_name is not null')).length, 0);
+
+  const linked = setup(GOOGLE_ENV);
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /2 pushed, 0 failed, 0 skipped/);
+  assert.equal(linked.google.length, 2);
+  assert.equal(linked.google[0].names[0].familyName, 'Ming');
+  const saved = await rows('select google_resource_name from card_connect.contacts order by id');
+  assert.deepEqual(saved.map((r) => r.google_resource_name), ['people/c1', 'people/c1']);
+
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /Nothing to backfill/);
+  assert.equal(linked.google.length, 2); // nothing pushed twice
+});
+
+test('/backfill_google counts already-linked contacts as skipped and leaves failures unlinked for a retry', async () => {
+  // setup() replaces global fetch, so the linked setup comes last: its stub serves the backfill posts.
+  const unlinked = setup();
+  await saveCard(unlinked.env); // saved to the CRM only
+  const linked = setup(GOOGLE_ENV);
+  await saveCard(linked.env); // saved straight to Google: already linked
+
+  linked.state.failGoogleCreate = true;
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /0 pushed, 1 failed, 1 skipped/);
+  assert.equal((await rows('select 1 from card_connect.contacts where google_resource_name is null')).length, 1);
+
+  linked.state.failGoogleCreate = false;
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /1 pushed, 0 failed, 1 skipped/);
+  assert.equal((await rows('select 1 from card_connect.contacts where google_resource_name is null')).length, 0);
+});
+
+test('/backfill_google is owner-only like every other command', async () => {
+  const { env, calls, google } = setup(GOOGLE_ENV);
+  await post(env, text('/backfill_google', 99));
+  assert.match(lastText(calls), /Not authorised/);
+  assert.equal(google.length, 0);
 });

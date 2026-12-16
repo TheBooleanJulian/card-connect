@@ -11,11 +11,24 @@ async function accessToken(env) {
   const res = await fetch(t.token_uri || 'https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: t.client_id, client_secret: t.client_secret, refresh_token: t.refresh_token, grant_type: 'refresh_token' })
+    body: new URLSearchParams({ client_id: t.client_id, client_secret: t.client_secret, refresh_token: t.refresh_token, grant_type: 'refresh_token' }),
+    signal: AbortSignal.timeout(10000)
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.access_token) throw new Error(`Google token refresh failed: ${res.status} ${data.error || ''}`.trim());
   return data.access_token;
+}
+
+// For /healthz: is the Google link usable right now? One refresh-token exchange, no contact created.
+// 'not linked' (no secret — a supported configuration, not a failure), 'ok', or 'FAIL: <reason>'.
+export async function checkLink(env) {
+  if (!isLinked(env)) return 'not linked';
+  try {
+    await accessToken(env);
+    return 'ok';
+  } catch (err) {
+    return `FAIL: ${err.message}`;
+  }
 }
 
 // "Tan Wei Ming" -> given "Tan Wei", family "Ming" (same split the People API form uses for a single name field).

@@ -51,6 +51,7 @@ Reminders go out once a day at 09:00 Singapore time. All due dates live in the d
 | `/search <text>` | Find by name, company, email, phone or notes |
 | `/show <id>` | A contact's full card and buttons |
 | `/delete <id>` | Delete a contact from the bot's CRM (a Google Contact is left alone) |
+| `/backfill_google` | Push contacts saved while Google was unlinked into Google Contacts (safe to re-run) |
 | `/cancel` | Discard pending cards / stop the current questions |
 
 ### Why a link instead of auto-sending WhatsApp
@@ -85,17 +86,30 @@ Model access needs no key: the Worker reaches the gateway through its `LLM` serv
    | `SERPER_API_KEY` | ❌ | Contact research via search. Without it, intel is inferred from the card alone and labelled low-confidence |
    | `GOOGLE_TOKEN_JSON` | ❌ | Contents of `token.json` from `authorize_google.py`. Without it, contacts stay in the bot's CRM only |
 
-4. **Deploy.** `npx wrangler deploy`, then open `/healthz`: both checks should say `ok`.
+4. **Deploy.** `npx wrangler deploy`, then open `/healthz`: the `postgres` and `gateway` checks should say `ok`. The Google link is reported too (see "Google Contacts setup" below): `"google": "not linked"` while no Google account is linked, `checks.google: "ok"` once it is, and `checks.google: "FAIL: …"` — with the whole health check failing — if the link is set but Google rejects the stored token.
 5. **Webhook.** `https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://card-connect.thebooleanjulian.dev/webhook&secret_token=<WEBHOOK_SECRET>`
 6. Add the repo to `thebooleanjulian-bot-core/deploy/workers-fleet.json` so bot-core updates redeploy it.
 
 ### Google Contacts setup (optional, one-time)
 
+Without this, contacts are saved to the bot's CRM only. With it, every saved contact is also created in the linked Google account (and so syncs to your phone). Sign in with the Google account that should receive the contacts.
+
 1. In the [Google Cloud Console](https://console.cloud.google.com/), create a project (or reuse one) and enable the **People API**.
-2. Configure the OAuth consent screen (External is fine; add your own Gmail as a test user if it stays in Testing mode).
+2. Configure the OAuth consent screen (External is fine) and set its publishing status to **Production**. This matters: in Testing mode Google expires refresh tokens after 7 days, so the link would silently die every week. Production without verification is fine for your own account — you'll click through an "unverified app" warning once during authorisation.
 3. Create an **OAuth client ID** of type **Desktop app**, download it, and save it as `credentials.json` in this folder.
 4. `pip install -r requirements.txt`, then `python authorize_google.py` — it opens a browser for you to sign in and approve access, and writes `token.json`.
-5. `npx wrangler secret put GOOGLE_TOKEN_JSON < token.json`
+5. Upload it as the Worker secret. In PowerShell (the `<` redirect is cmd/bash syntax and fails there):
+   ```powershell
+   Get-Content token.json -Raw | npx wrangler secret put GOOGLE_TOKEN_JSON
+   ```
+   In bash/cmd: `npx wrangler secret put GOOGLE_TOKEN_JSON < token.json`
+6. Confirm: `npx wrangler secret list` shows `GOOGLE_TOKEN_JSON`, `/healthz` reports `checks.google: "ok"`, and a test card replies "Saved to Google Contacts and the bot's CRM."
+
+`credentials.json` and `token.json` are gitignored — keep them out of the repo, and run this from a clone outside any synced folder (e.g. `C:\dev\card-connect`).
+
+**Health check meanings** (`/healthz`): `"google": "not linked"` (top level) means the secret is absent — a supported setup, health still passes. `checks.google: "ok"` means the stored refresh token still exchanges for an access token. `checks.google: "FAIL: <reason>"` means the secret is set but Google rejects it (revoked, expired, or malformed) — health fails so the dead link is visible; re-run steps 4–5 to re-link. The check is a single token exchange; it never creates a contact.
+
+**Contacts saved while unlinked** stay in the bot's CRM only — linking later does not push them retroactively. Send the bot `/backfill_google` to push every contact in the chat that has no Google resource yet. It replies with pushed / failed / skipped counts, writes each new Google resource name back to the CRM, and is idempotent: contacts already in Google Contacts are skipped, so re-running after fixing a failure only retries what is still missing.
 
 ## How extraction works
 
@@ -121,7 +135,7 @@ card-connect/
 |-- worker.js              # webhook, handlers, notes conversation, reminders, storage queries
 |-- core.js                # pure logic: card validation, pipeline rules, intel shaping, message formats
 |-- prompts.js             # every prompt sent to the gateway
-|-- google.js              # People API contact creation (REST)
+|-- google.js              # People API contact creation (REST) + link check for /healthz
 |-- schema.sql             # Postgres schema (same as the thebooleanjulian-db migration)
 |-- wrangler.jsonc         # Worker config: bindings, cron, route
 |-- authorize_google.py    # one-time local OAuth linking script (optional)
@@ -137,6 +151,7 @@ card-connect/
 - [x] Structured JSON extraction (name, org, title, phone, email, website, address, LinkedIn)
 - [x] Confirm-before-save flow with inline keyboard
 - [x] Google Contacts creation via People API
+- [x] Google link health check on `/healthz` + `/backfill_google` for contacts saved while unlinked
 - [x] `wa.me` click-to-chat link generation with a pre-filled greeting
 - [x] Post-event follow-up cadence: meeting notes, drafted first-touch email/VIP note, day-3 LinkedIn nudge, day-14 second-touch draft
 - [x] Contact research: positions, likely pain points, suggested opener
