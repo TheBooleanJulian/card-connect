@@ -16,10 +16,10 @@
 import { log, api, verifyWebhook, parseCommand, healthz, statusPage, serveBrand } from 'thebooleanjulian-bot-core';
 import { withDb, dbCheck } from 'thebooleanjulian-bot-core/db';
 import { checkLink, createContact, isLinked } from './google.js';
-import { DRAFTS, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
+import { DRAFTS, EXTRACT_SIDE_SYSTEM, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
-  codeBlock, coerceJson, contactContext, contactKeyboard, contactLines, copyKeyboard, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl, greetingText,
+  codeBlock, coerceJson, contactContext, contactKeyboard, copyKeyboard, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl, greetingText,
   formatPipeline, formatReminder, intelContext, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, searchQuery, whatsappLink
 } from './core.js';
 
@@ -92,7 +92,7 @@ async function extractCard(env, dataUrl) {
 // A card's back side: same read, but no name required — backs often carry only contact details or a QR-side blurb.
 async function extractSide(env, dataUrl) {
   const reply = await llm(env, 'card-extract', [
-    { role: 'system', content: EXTRACT_SYSTEM },
+    { role: 'system', content: EXTRACT_SIDE_SYSTEM },
     { role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl } }, { type: 'text', text: 'Extract the contact details from this side of a name card.' }] }
   ], { maxTokens: 1024 });
   return normaliseSide(parseJson(reply)); // null = nothing usable on this side
@@ -214,12 +214,16 @@ const store = {
   updatePending: (env, pid, chatId, card) => q(env, (sql) => sql`
     update card_connect.pending set card = ${jsonb(card)}::jsonb where pid = ${pid} and chat_id = ${String(chatId)}`),
   // The pending card whose owner tapped "Add back side" (flag lives in the card JSON; no schema change needed).
+  // Checked in JS after coerceJson so it holds however the driver returns jsonb.
   awaitingBack: async (env, chatId) => {
-    const r = (await q(env, (sql) => sql`
+    const rows = await q(env, (sql) => sql`
       select pid, card from card_connect.pending
-      where chat_id = ${String(chatId)} and coalesce((card->>'_awaiting_back')::boolean, false)
-      order by created_at desc limit 1`))[0];
-    return r ? { pid: r.pid, card: coerceJson(r.card) } : null;
+      where chat_id = ${String(chatId)} order by created_at desc`);
+    for (const r of rows) {
+      const card = coerceJson(r.card);
+      if (card && typeof card === 'object' && card._awaiting_back) return { pid: r.pid, card };
+    }
+    return null;
   },
 
   setConv: (env, chatId, contactId, step) => q(env, (sql) => sql`
@@ -379,7 +383,7 @@ async function sendIntel(env, chatId, contact) {
     followup_opener: result.follow_up_opener ? String(result.follow_up_opener) : null,
     linkedin: !contact.linkedin && result.linkedin_url ? result.linkedin_url : null
   });
-  return send(env, chatId, formatIntel(result, name), HTML);
+  return send(env, chatId, formatIntel(result, name), { ...HTML, reply_markup: result.follow_up_opener ? copyKeyboard(String(result.follow_up_opener), '📋 Copy opener') : undefined });
 }
 
 async function sendFirstDraft(env, chatId, contact) {
@@ -567,13 +571,23 @@ async function onCommand(env, msg, cmd) {
     case 'list': {
       const contacts = await store.list(env, chatId);
       if (!contacts.length) return send(env, chatId, NO_CONTACTS);
-      return send(env, chatId, [`📋 <b>Recent contacts</b> (${contacts.length} shown) — /show &lt;id&gt; for details\n`, ...contactLines(contacts)].join('\n'), HTML);
+      const buttons = contacts.map((c) => [{
+        text: `📇 ${String(c.full_name || 'Unknown').slice(0, 40)}${c.organization ? ` — ${String(c.organization).slice(0, 30)}` : ''}`,
+        callback_data: `show:${c.id}`
+      }]);
+      return send(env, chatId, `📋 <b>Recent contacts</b> (${contacts.length} shown) — tap a name for their card and actions`,
+        { ...HTML, reply_markup: { inline_keyboard: buttons } });
     }
     case 'search': {
       if (!cmd.args) return send(env, chatId, 'Usage: /search <name, company, email, phone or note text>');
       const results = await store.search(env, chatId, cmd.args);
       if (!results.length) return send(env, chatId, `🔎 No results for “${cmd.args}”.`);
-      return send(env, chatId, [`🔎 <b>Results for “${esc(cmd.args)}”</b> — /show &lt;id&gt; for details\n`, ...contactLines(results)].join('\n'), HTML);
+      const buttons = results.map((c) => [{
+        text: `📇 ${String(c.full_name || 'Unknown').slice(0, 40)}${c.organization ? ` — ${String(c.organization).slice(0, 30)}` : ''}`,
+        callback_data: `show:${c.id}`
+      }]);
+      return send(env, chatId, `🔎 <b>Results for “${esc(cmd.args)}”</b> — tap a name for their card and actions`,
+        { ...HTML, reply_markup: { inline_keyboard: buttons } });
     }
     case 'show': {
       const id = idArg(cmd.args);
@@ -655,6 +669,7 @@ async function onCallback(env, cb) {
   const id = idArg(arg);
   const contact = id == null ? null : await store.get(env, id, chatId);
   if (!contact) return answer(env, cb, 'That contact no longer exists.', true);
+  if (action === 'show') { await answer(env, cb); return sendContact(env, chatId, contact); }
 
   if (action === 'stage') {
     if (!STAGES.includes(stage)) return answer(env, cb, 'Unknown stage.');

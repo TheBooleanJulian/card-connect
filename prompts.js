@@ -30,6 +30,35 @@ Rules:
 - Output raw JSON only. Never wrap it in markdown code fences or quotes.
 `;
 
+// Back sides often carry no name — only a QR, numbers, an address. Extract whatever contact details exist;
+// a missing name is normal here and is NOT an error.
+export const EXTRACT_SIDE_SYSTEM = `You are the extraction engine behind a Telegram bot called Card Connect.
+You are given a photo of ONE SIDE of a business/name card (often the back).
+Extract every contact detail printed on this side and return ONLY a single
+JSON object — no markdown fences, no commentary, no preamble.
+
+Schema (omit a key entirely if that field isn't present on this side):
+{
+  "full_name": string,
+  "organization": string,
+  "title": string,
+  "phones": [string, ...],  // as printed, digits/+ only, one per number
+  "emails": [string, ...],
+  "website": string,
+  "address": string,
+  "linkedin": string
+}
+
+Rules:
+- Only include a field if it is actually printed on this side. Do not guess.
+- A missing name is normal for a card side — never treat it as an error.
+- Normalise phone numbers to include a country code if one is printed or
+  clearly implied by context; otherwise keep the digits as printed.
+- Output {"error": "NOT_A_NAMECARD"} only if the image is not a card side at
+  all, or contains no legible contact details whatsoever.
+- Output raw JSON only. Never wrap it in markdown code fences or quotes.
+`;
+
 export const INTEL_SYSTEM = `You are a sharp B2B sales intelligence analyst working for Julian, a Singapore
 solopreneur. Given the details from someone's name card, Julian's own notes
 about the conversation (if any) and Google search snippets about that person

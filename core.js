@@ -355,7 +355,7 @@ export function formatIntel(result, name) {
     });
   }
 
-  if (result.follow_up_opener) lines.push('', '✉️ <b>Suggested opener</b>', `<i>${esc(result.follow_up_opener)}</i>`);
+  if (result.follow_up_opener) lines.push('', '✉️ <b>Suggested opener</b> (tap to copy)', codeBlock(result.follow_up_opener));
 
   const url = String(result.linkedin_url || '');
   if (url.startsWith('https://')) lines.push('', `🔗 <a href="${esc(url)}">LinkedIn profile</a>`);

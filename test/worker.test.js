@@ -90,6 +90,43 @@ async function saveCard(env) {
   return Number((await rows('select id from card_connect.contacts order by id desc limit 1'))[0].id);
 }
 
+test('double-sided card: Add back side merges a nameless back read into the pending card', async () => {
+  const { env, calls, state } = setup();
+  await post(env, photo());
+  const [{ pid }] = await rows('select pid from card_connect.pending');
+  await post(env, tap(`back:${pid}`));
+  assert.match(lastText(calls), /Send a photo of the back side/);
+  state.extract = JSON.stringify({ phones: ['+65 6123 4567'], website: 'acme.sg' });
+  await post(env, photo());
+  assert.match(lastText(calls), /Back side added/);
+  assert.match(lastText(calls), /\+65 6123 4567/);
+  assert.match(lastText(calls), /Tan Wei Ming/);
+  const [{ card }] = await rows('select card from card_connect.pending');
+  const parsed = typeof card === 'string' ? JSON.parse(card) : card;
+  assert.equal(parsed._awaiting_back, undefined);
+  assert.deepEqual(parsed.phones, ['+65 9123 4567', '+65 6123 4567']);
+});
+
+test('/list shows tappable names; tapping one brings up the contact card with actions', async () => {
+  const { env, calls } = setup();
+  const id = await saveCard(env);
+  await post(env, text('/list'));
+  const list = calls.at(-1).body;
+  assert.equal(list.reply_markup.inline_keyboard[0][0].callback_data, `show:${id}`);
+  await post(env, tap(`show:${id}`));
+  assert.match(lastText(calls), /Tan Wei Ming/);
+  assert.ok(calls.at(-1).body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data.startsWith(`stage:${id}:`)));
+});
+
+test('intel message carries a copy button for the suggested opener', async () => {
+  const { env, calls } = setup();
+  await saveCard(env);
+  const intelMsg = calls.find((c) => c.method === 'sendMessage' && c.body.text?.includes('Suggested opener'));
+  assert.ok(intelMsg, 'intel message sent');
+  assert.match(intelMsg.body.text, /<pre>Great meeting you!<\/pre>/);
+  assert.equal(intelMsg.body.reply_markup.inline_keyboard[0][0].copy_text.text, 'Great meeting you!');
+});
+
 test('rejects webhook calls without the secret', async () => {
   const { env, calls } = setup();
   assert.equal((await post(env, text('/list'), 'wrong')).status, 403);
@@ -274,11 +311,12 @@ test('/pipeline, /list, /search, /show, /delete', async () => {
   await post(env, text('/pipeline'));
   assert.match(lastText(calls), /🆕 New — <b>1<\/b>/);
   await post(env, text('/list'));
-  assert.match(lastText(calls), new RegExp(`Tan Wei Ming</b> — Acme &lt;Pte&gt; Ltd 🆕 New <code>${id}</code>`));
+  assert.equal(calls.at(-1).body.reply_markup.inline_keyboard[0][0].callback_data, `show:${id}`);
+  assert.match(calls.at(-1).body.reply_markup.inline_keyboard[0][0].text, /Tan Wei Ming — Acme/);
   await post(env, text('/search acme.sg'));
-  assert.match(lastText(calls), /Tan Wei Ming/);
+  assert.match(calls.at(-1).body.reply_markup.inline_keyboard[0][0].text, /Tan Wei Ming/);
   await post(env, text('/search 9123'));
-  assert.match(lastText(calls), /Tan Wei Ming/);
+  assert.match(calls.at(-1).body.reply_markup.inline_keyboard[0][0].text, /Tan Wei Ming/);
   await post(env, text('/search %'));
   assert.match(lastText(calls), /No results/);
   await post(env, text(`/show ${id}`));
