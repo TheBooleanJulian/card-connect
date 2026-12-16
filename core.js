@@ -64,6 +64,38 @@ export function normaliseCard(data) {
   return card.full_name ? card : null;
 }
 
+// One side of a double-sided card: same coercion as normaliseCard, but a back side often has no name,
+// so any usable field counts. Returns null when nothing usable was read.
+export function normaliseSide(data) {
+  if (!data || data.error) return null;
+  const side = {};
+  for (const field of TEXT_FIELDS) {
+    if (scalar(data[field])) side[field] = String(data[field]).trim();
+  }
+  for (const field of LIST_FIELDS) {
+    const value = scalar(data[field]) ? [data[field]] : data[field];
+    if (Array.isArray(value)) {
+      const items = value.filter(scalar).map((v) => String(v).trim());
+      if (items.length) side[field] = items;
+    }
+  }
+  return Object.keys(side).length ? side : null;
+}
+
+// Merge a card's back side into its front: front text wins, back fills gaps; phones/emails are unioned.
+export function mergeCardSides(front, back) {
+  const merged = { ...front };
+  for (const field of TEXT_FIELDS) {
+    if (!merged[field] && back[field]) merged[field] = back[field];
+  }
+  for (const field of LIST_FIELDS) {
+    const seen = new Set((merged[field] || []).map((v) => v.toLowerCase()));
+    const extra = (back[field] || []).filter((v) => !seen.has(v.toLowerCase()));
+    if (extra.length) merged[field] = [...(merged[field] || []), ...extra];
+  }
+  return merged;
+}
+
 // ── time ───────────────────────────────────────────────────────────────────
 
 const DAY_MS = 86400000;
