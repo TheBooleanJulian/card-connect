@@ -106,7 +106,16 @@ test('formatIntel only links https URLs', () => {
 test('Google person body', () => {
   const body = personBody({ full_name: 'Tan Wei Ming', organization: 'Acme', phones: ['+651'], emails: ['a@b.sg'], website: 'acme.sg' });
   assert.deepEqual(body.names, [{ givenName: 'Tan Wei', familyName: 'Ming' }]);
-  assert.deepEqual(body.organizations, [{ name: 'Acme', title: '' }]);
+  assert.deepEqual(body.organizations, [{ name: 'Acme' }]); // empty fields omitted, not sent as ''
   assert.deepEqual(body.phoneNumbers, [{ value: '+651' }]);
+  assert.deepEqual(body.urls, [{ value: 'https://acme.sg' }]); // bare domains gain a scheme
   assert.equal(body.addresses, undefined);
+});
+
+test('Google person body: title-only org, junk website and bad emails are dropped, not sent', () => {
+  const body = personBody({ full_name: 'Treacious Lim', title: 'Co-Founder & Director', emails: ['sales@customtrea.com', 'not-an-email'], website: 'shopwith-trea.com' });
+  assert.deepEqual(body.organizations, [{ title: 'Co-Founder & Director' }]);
+  assert.deepEqual(body.emailAddresses, [{ value: 'sales@customtrea.com' }]);
+  assert.deepEqual(body.urls, [{ value: 'https://shopwith-trea.com' }]);
+  assert.equal(personBody({ full_name: 'X', website: 'not a url' }).urls, undefined);
 });
