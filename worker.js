@@ -15,7 +15,7 @@
 
 import { log, api, verifyWebhook, parseCommand, healthz, statusPage, serveBrand } from 'thebooleanjulian-bot-core';
 import { withDb, dbCheck } from 'thebooleanjulian-bot-core/db';
-import { createContact, isLinked } from './google.js';
+import { checkLink, createContact, isLinked } from './google.js';
 import { DRAFTS, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
@@ -43,6 +43,7 @@ const HELP_TEXT =
   '/search &lt;text&gt; — find by name, company, email, phone or notes\n' +
   "/show &lt;id&gt; — a contact's card and buttons\n" +
   '/delete &lt;id&gt; — delete a contact\n' +
+  '/backfill_google — push contacts saved while Google was unlinked into Google Contacts\n' +
   '/cancel — discard pending cards / stop the current questions\n\n' +
   'Nothing is ever sent to your contacts automatically.\n\n' +
   '⏰ Reminders arrive daily at 09:00 (Singapore time).';
@@ -184,6 +185,14 @@ const store = {
   dueSecondTouch: (env) => many(q(env, (sql) => sql`select * from card_connect.contacts where second_touch_at <= now() order by second_touch_at limit 50`)),
   clearLinkedin: (env, id) => q(env, (sql) => sql`update card_connect.contacts set linkedin_nudge_at = null where id = ${id}`),
   clearSecondTouch: (env, id) => q(env, (sql) => sql`update card_connect.contacts set second_touch_at = null where id = ${id}`),
+
+  // Saved while Google was unlinked (or its push failed): google_resource_name is still null.
+  unlinkedGoogle: (env, chatId) => many(q(env, (sql) => sql`
+    select * from card_connect.contacts where chat_id = ${String(chatId)} and google_resource_name is null order by id asc limit 200`)),
+  googleLinkedCount: async (env, chatId) => Number((await q(env, (sql) => sql`
+    select count(*) as n from card_connect.contacts where chat_id = ${String(chatId)} and google_resource_name is not null`))[0].n),
+  setGoogleResource: (env, id, resourceName) => q(env, (sql) => sql`
+    update card_connect.contacts set google_resource_name = ${resourceName} where id = ${id}`),
 
   putPending: (env, pid, chatId, card) => q(env, (sql) => sql`
     insert into card_connect.pending (pid, chat_id, card) values (${pid}, ${String(chatId)}, ${jsonb(card)}::jsonb)`),
@@ -442,6 +451,35 @@ export async function runReminders(env) {
 // ── commands, buttons, text ────────────────────────────────────────────────
 const idArg = (text) => (/^\d{1,15}$/.test(String(text || '').trim()) ? Number(String(text).trim()) : null);
 
+// Push every contact in this chat that never reached Google Contacts (saved while unlinked, or its push
+// failed). Idempotent: a contact with a google_resource_name is never selected, so re-running only
+// retries what is still missing. Owner-only via the same allow-list as every other command.
+async function backfillGoogle(env, chatId) {
+  if (!isLinked(env)) {
+    return send(env, chatId, "Google Contacts isn't linked yet, so there's nothing to backfill into. Link it first (README: \"Google Contacts setup\"), then run /backfill_google again — contacts saved meanwhile are safe in the bot's CRM.");
+  }
+  const pending = await store.unlinkedGoogle(env, chatId);
+  const skipped = await store.googleLinkedCount(env, chatId);
+  if (!pending.length) {
+    return send(env, chatId, `✅ Nothing to backfill — all ${skipped} contact${skipped === 1 ? '' : 's'} in this chat ${skipped === 1 ? 'is' : 'are'} already in Google Contacts.`);
+  }
+  let pushed = 0, failed = 0;
+  for (const contact of pending) {
+    try {
+      const resourceName = await createContact(env, contact);
+      if (!resourceName) throw new Error('Google returned no resource name');
+      await store.setGoogleResource(env, contact.id, resourceName);
+      pushed++;
+    } catch (err) {
+      log.error('google backfill failed', { contact: contact.id, error: err.message });
+      failed++;
+    }
+  }
+  return send(env, chatId,
+    `📇 Google backfill done: ${pushed} pushed, ${failed} failed, ${skipped} skipped (already in Google Contacts).` +
+    (failed ? '\nFailed contacts stay unlinked — fix the cause (often a stale Google authorisation) and run /backfill_google again; linked contacts are never pushed twice.' : ''));
+}
+
 async function onCommand(env, msg, cmd) {
   const chatId = msg.chat.id;
   switch (cmd.name) {
@@ -488,6 +526,8 @@ async function onCommand(env, msg, cmd) {
         ? `🗑 Contact ${id} deleted from the bot's CRM. (A Google Contact, if one was saved, is untouched.)`
         : '❌ No contact with that id.');
     }
+    case 'backfill_google':
+      return backfillGoogle(env, chatId);
     default:
       return send(env, chatId, "I don't know that command — /help lists what I can do.");
   }
@@ -589,7 +629,13 @@ export default {
     const brand = serveBrand(request);
     if (brand) return brand;
     if (pathname === '/healthz') {
-      return healthz(env, { checks: { postgres: await dbCheck(env, ctx), gateway: env.LLM ? 'ok' : 'FAIL: LLM binding missing' } });
+      // bot-core healthz fails unless every check is exactly 'ok'. An unlinked Google account is a
+      // supported configuration, so 'not linked' is reported as its own field instead of a check;
+      // a linked-but-broken Google ('FAIL: …') does fail health, so a dead link can't hide again.
+      const google = await checkLink(env);
+      const checks = { postgres: await dbCheck(env, ctx), gateway: env.LLM ? 'ok' : 'FAIL: LLM binding missing' };
+      if (google !== 'not linked') checks.google = google;
+      return healthz(env, { checks, extra: google === 'not linked' ? { google } : {} });
     }
     if (pathname === '/' || pathname === '/status') {
       return statusPage(env, {
@@ -599,7 +645,8 @@ export default {
         description: 'Send a photo of a name card: it is read, saved on your say-so, researched, and followed up through a sales pipeline. Reminders at 09:00 SGT.',
         ok: (await dbCheck(env, ctx)) === 'ok',
         commands: [['/pipeline', 'Contacts by stage'], ['/followups', 'Follow-ups due now'], ['/list', 'Recent contacts'],
-          ['/search <text>', 'Find a contact'], ['/show <id>', "A contact's card"], ['/delete <id>', 'Delete a contact']]
+          ['/search <text>', 'Find a contact'], ['/show <id>', "A contact's card"], ['/delete <id>', 'Delete a contact'],
+          ['/backfill_google', 'Push unlinked contacts to Google Contacts']]
       });
     }
     if (pathname === '/webhook' && request.method === 'POST') {
