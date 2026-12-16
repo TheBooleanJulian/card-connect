@@ -37,3 +37,33 @@ test('checkLink: a malformed secret and a network error both report FAIL', async
   globalThis.fetch = async () => { throw new Error('connection reset'); };
   assert.equal(await checkLink(LINKED), 'FAIL: connection reset');
 });
+
+test('createContact: a 400 on the full body retries once with the minimal body', async () => {
+  const { createContact } = await import('../google.js');
+  const bodies = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('oauth2.googleapis.com')) return Response.json({ access_token: 'x' });
+    bodies.push(JSON.parse(init.body));
+    if (bodies.length === 1) return Response.json({ error: { message: 'Invalid url' } }, { status: 400 });
+    return Response.json({ resourceName: 'people/c123' });
+  };
+  const rn = await createContact(LINKED, { full_name: 'Treacious Lim', title: 'Director', emails: ['sales@customtrea.com'], website: 'shopwith-trea.com', address: '11 Yishun Industrial Street 1' });
+  assert.equal(rn, 'people/c123');
+  assert.equal(bodies.length, 2);
+  assert.ok(bodies[0].urls && bodies[0].addresses); // full body first
+  assert.equal(bodies[1].urls, undefined); // minimal retry drops the arguable fields
+  assert.equal(bodies[1].addresses, undefined);
+  assert.ok(bodies[1].names && bodies[1].emailAddresses);
+});
+
+test('createContact: a non-400 failure is not retried', async () => {
+  const { createContact } = await import('../google.js');
+  let creates = 0;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('oauth2.googleapis.com')) return Response.json({ access_token: 'x' });
+    creates++;
+    return Response.json({ error: { message: 'backend error' } }, { status: 500 });
+  };
+  await assert.rejects(() => createContact(LINKED, { full_name: 'Tan' }), /500/);
+  assert.equal(creates, 1);
+});
