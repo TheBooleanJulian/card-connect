@@ -71,6 +71,12 @@ WhatsApp's Business API only allows automated freeform messages to numbers that 
 | Research | One Google search per contact via [Serper.dev](https://serper.dev) — optional. LinkedIn itself is never fetched |
 | WhatsApp | `wa.me` click-to-chat links (no API, no automation) |
 
+## Screenshots
+
+Demo chat with sample data, drawn from the bot's own message code. It is not a capture of a real Telegram conversation.
+
+![Demo chat: a sample name card is read, confirmed and saved with follow-up buttons](docs/screenshots/demo-chat.png)
+
 ## Going live
 
 Model access needs no key: the Worker reaches the gateway through its `LLM` service binding, and the gateway already knows the `card-connect` service.
