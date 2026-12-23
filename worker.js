@@ -16,11 +16,11 @@
 import { log, api, verifyWebhook, parseCommand, healthz, statusPage, serveBrand } from 'thebooleanjulian-bot-core';
 import { withDb, dbCheck } from 'thebooleanjulian-bot-core/db';
 import { checkLink, createContact, isLinked } from './google.js';
-import { DRAFTS, EXTRACT_SIDE_SYSTEM, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
+import { DRAFTS, EXTRACT_SIDE_SYSTEM, EXTRACT_SYSTEM, EXTRACT_TEXT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
   codeBlock, coerceJson, contactContext, contactKeyboard, copyKeyboard, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl, greetingText,
-  formatPipeline, formatReminder, intelContext, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, searchQuery, whatsappLink
+  formatPipeline, formatReminder, intelContext, looksLikeContactText, MAX_CONTACT_TEXT, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, searchQuery, whatsappLink
 } from './core.js';
 
 const SERVICE = 'card-connect';
@@ -36,6 +36,8 @@ const HELP_TEXT =
   '3️⃣ Save the contact and hand you a WhatsApp link with a greeting pre-filled — you tap it to actually send\n' +
   '4️⃣ Research them and suggest pain points and an opener\n' +
   '5️⃣ Draft your follow-ups and remind you when each is due\n\n' +
+  'No card? Type or paste their details instead (name plus a phone, email or company — an email signature works) ' +
+  'and I\'ll do the same.\n\n' +
   '<b>Commands</b>\n' +
   '/pipeline — contacts by stage\n' +
   '/followups — follow-ups that are due now\n' +
@@ -87,6 +89,17 @@ async function extractCard(env, dataUrl) {
     { role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl } }, { type: 'text', text: 'Extract the contact details from this name card.' }] }
   ], { maxTokens: 1024 });
   return normaliseCard(parseJson(reply)); // null = not a name card
+}
+
+// Typed or pasted details: the same JSON as a card read. `side` reads leniently (no name needed), for text
+// pasted after "Add back side".
+async function extractText(env, text, { side = false } = {}) {
+  const reply = await llm(env, 'card-extract', [
+    { role: 'system', content: EXTRACT_TEXT_SYSTEM },
+    { role: 'user', content: `Extract the contact details from this text:\n\n${text}` }
+  ], { maxTokens: 1024 });
+  const data = parseJson(reply);
+  return side ? normaliseSide(data) : normaliseCard(data); // null = no usable contact
 }
 
 // A card's back side: same read, but no name required — backs often carry only contact details or a QR-side blurb.
@@ -299,6 +312,56 @@ async function onImage(env, msg) {
   await store.putPending(env, pid, chatId, card);
   await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
   return send(env, chatId, `Here's what I read:\n\n${formatCardSummary(card)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(pid) });
+}
+
+// ── typed / pasted details -> confirm (the same pending card, buttons and save path as a photo) ─────────
+async function onContactText(env, msg, text) {
+  const chatId = msg.chat.id;
+  if (text.length > MAX_CONTACT_TEXT) {
+    return send(env, chatId, "That's a lot of text for one contact — paste just their details (name, company, role, phone, email).");
+  }
+  const waiting = await store.awaitingBack(env, chatId);
+  if (waiting) return onBackText(env, chatId, text, waiting);
+
+  const status = await send(env, chatId, 'Reading those details... 🔍');
+  const done = (reply) => api(env, 'editMessageText', { chat_id: chatId, message_id: status.message_id, text: reply }).catch(() => {});
+
+  let card;
+  try {
+    card = await extractText(env, text);
+  } catch (err) {
+    log.error('text extraction failed', { error: err.message });
+    return done(err.message.startsWith('gateway')
+      ? `I couldn't reach the model to read those details (${err.message}). Try again in a bit.`
+      : "I couldn't make sense of those details — mind sending them again, or a photo of their card?");
+  }
+  if (!card) return done("I couldn't find a person's name in that — include their name with the phone, email or company, or send a photo of their card.");
+
+  const pid = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+  await store.putPending(env, pid, chatId, card);
+  await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+  return send(env, chatId, `Here's what I read:\n\n${formatCardSummary(card)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(pid) });
+}
+
+// Text after "Add back side": read leniently and merge into the pending card, like a back-side photo.
+async function onBackText(env, chatId, text, waiting) {
+  const status = await send(env, chatId, 'Reading those details... 🔍');
+  const done = (reply) => api(env, 'editMessageText', { chat_id: chatId, message_id: status.message_id, text: reply }).catch(() => {});
+
+  let side;
+  try {
+    side = await extractText(env, text, { side: true });
+  } catch (err) {
+    log.error('back-side text extraction failed', { error: err.message });
+    return done("I couldn't read those details — try again, or tap Save on the card above to keep what's there.");
+  }
+  if (!side) return done("I couldn't find contact details in that — try again, or tap Save on the card above to keep what's there.");
+
+  const merged = mergeCardSides(waiting.card, side);
+  delete merged._awaiting_back;
+  await store.updatePending(env, waiting.pid, chatId, merged);
+  await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+  return send(env, chatId, `Details added 🔄 Here's the combined read:\n\n${formatCardSummary(merged)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(waiting.pid) });
 }
 
 const pendingKeyboard = (pid) => ({
@@ -642,7 +705,8 @@ async function onMessage(env, msg) {
   if (conv?.step === 'topic' || conv?.step === 'request') return advance(env, chatId, conv, text);
   if (conv?.step === 'voice') return send(env, chatId, 'Send a voice memo, or /skip.');
   if (conv?.step === 'vip') return advance(env, chatId, conv, null);
-  return send(env, chatId, "Send me a photo of a business/name card and I'll take it from there! 📇");
+  if (looksLikeContactText(text)) return onContactText(env, msg, text);
+  return send(env, chatId, "Send me a photo of a business/name card, or paste their details (name plus a phone, email or company), and I'll take it from there! 📇");
 }
 
 // save:<pid> | discard:<pid> | vip:yes|no | stage:<id>:<stage> | snooze:<id> | delete:<id> | note:<id> | intel:<id>
@@ -658,7 +722,7 @@ async function onCallback(env, cb) {
     const card = await store.getPending(env, arg, chatId);
     if (!card) return edit(env, cb, "This card's no longer pending — send a fresh photo to try again.");
     await store.updatePending(env, arg, chatId, { ...card, _awaiting_back: true });
-    return edit(env, cb, `Here's what I read:\n\n${formatCardSummary(card)}\n\n📷 Send a photo of the back side and I'll merge it in — or tap Save to keep just the front.`, { ...HTML, reply_markup: pendingKeyboard(arg) });
+    return edit(env, cb, `Here's what I read:\n\n${formatCardSummary(card)}\n\n📷 Send a photo of the back side (or paste the extra details) and I'll merge it in — or tap Save to keep just the front.`, { ...HTML, reply_markup: pendingKeyboard(arg) });
   }
   if (action === 'discard') {
     await answer(env, cb);

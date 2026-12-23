@@ -28,6 +28,8 @@ Send or forward a photo of a business/name card and Card Connect will:
 
 **Double-sided cards:** after the front is read, tap **🔄 Add back side** and send the back — the two reads merge (front wins, back fills gaps, phones/emails unioned). A back with no name on it is normal and handled.
 
+**No card? Type or paste the details.** Send a plain text message instead of a photo — a line like `Tan Wei Ming, CTO at Acme, +65 9123 4567`, an email signature, or details copied from a chat — and it goes through the same confirm, save, greeting, intel and follow-up steps. The text needs a name plus at least one sign of contact details (a phone number, an email, a web or LinkedIn address, or two or more lines); plain chat like "thanks!" just gets the usual hint. Text pasted after **🔄 Add back side** is merged into the pending card like a back-side photo.
+
 **One-tap actions:** save confirmations carry **👤 Open in Contacts** (straight to the Google Contact) and **📋 Copy greeting**; drafts and intel openers render in tap-to-copy blocks with copy buttons. `/list` and `/search` results are tappable name buttons that open the full contact card.
 
 ### Who it's for
@@ -138,6 +140,8 @@ Without this, contacts are saved to the bot's CRM only. With it, every saved con
 
 Telegram's own compressed copy of the photo is sent to a vision model with a strict prompt asking for a single JSON object (`full_name`, `organization`, `title`, `phones`, `emails`, `website`, `address`, `linkedin`) — fields are omitted rather than guessed if not printed on the card. Non-card images are rejected before anything is offered for saving. Images sent as files must be under 5 MB.
 
+Typed or pasted text goes through the same `card-extract` use case with a text-only prompt (`EXTRACT_TEXT_SYSTEM`) and the same JSON schema, so the rest of the bot can't tell the difference. Answers to the post-save questions and notes are never read as a new contact, and text over 3,000 characters is turned away.
+
 ## How the intel works
 
 With a Serper key, the bot runs one Google search for the person and passes the result snippets, the card and your meeting notes to the model. Positions and the LinkedIn link come only from the card or those results; the pain points are informed guesses and are labelled as likely, with a confidence level. Without a key the model has the card alone, and the result is marked low-confidence. The 🔍 Intel button on a contact's card runs it again, for instance after you've added notes.
@@ -183,6 +187,7 @@ card-connect/
 - [x] Double-sided card merging (front + back reads combined)
 - [x] Open-in-Contacts links, copy-to-clipboard buttons, tappable contact lists
 - [x] Health endpoint with Google-link verification
+- [x] Typed or pasted contact details as an alternative to a card photo
 
 **Planned**
 
@@ -192,6 +197,7 @@ card-connect/
 
 ## Changelog
 
+- **Unreleased** — Plain text input: type or paste a contact's details instead of sending a card photo, and they go through the same confirm, save, greeting, intel and follow-up pipeline. Text after 🔄 Add back side merges into the pending card
 - **v1.1.0** — *2026-12-16* — Double-sided cards (🔄 Add back side, merged reads), 👤 Open in Contacts links on saves and contact cards, 📋 copy buttons and tap-to-copy blocks for greetings/drafts/openers, tappable `/list` and `/search` results, `/delete` replies link to the untouched Google entry. 51/51 tests. Field-proven at a live networking event the same week: 12 contacts saved from real cards
 - **v1.0.0** — *2026-11-14* — Rewritten as a Cloudflare Worker (webhook, daily Cron Trigger, Postgres via Hyperdrive, thebooleanjulian-bot-core). The gateway is reached over a service binding, so the bot holds no model key. Pending cards and the notes conversation are stored in Postgres. New 🔍 Intel button to re-run research. The Python polling bot (v0.3.0) is in git history
 - **v0.3.0** — *2026-11-14* — Merged in the separate "Namecard CRM Bot" build (card-ocr): sales pipeline with stage buttons, daily follow-up reminders, snooze, notes, `/pipeline` `/followups` `/list` `/search` `/show` `/delete`, contact research, user allow-list. All model calls go through the thebooleanjulian-llm gateway. Day-3 / day-14 drafts are scheduled in the database instead of in-memory jobs, which did not survive a restart. Google Contacts is now optional

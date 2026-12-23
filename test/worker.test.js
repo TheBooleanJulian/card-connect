@@ -488,3 +488,65 @@ test('/setup re-registers the webhook with callback_query updates, guarded by SE
   assert.deepEqual(setWebhook.body.allowed_updates, ['message', 'callback_query']);
   assert.equal(setWebhook.body.secret_token, env.WEBHOOK_SECRET);
 });
+
+test('typed contact details -> the same confirm card, through card-extract with a text prompt, then the usual save', async () => {
+  const { env, calls, llm } = setup();
+  await post(env, text('Tan Wei Ming, CTO at Acme, +65 9123 4567, tan@acme.sg'));
+  assert.equal(llm[0].useCase, 'card-extract');
+  assert.match(llm[0].body.messages[0].content, /typed or pasted/);
+  assert.match(llm[0].body.messages[1].content, /Tan Wei Ming, CTO at Acme/);
+  assert.equal(calls.filter((c) => c.method === 'getFile').length, 0);
+  const confirm = calls.at(-1).body;
+  assert.match(confirm.text, /Tan Wei Ming/);
+  assert.equal(confirm.reply_markup.inline_keyboard[0][0].text, '✅ Save contact');
+  assert.equal((await rows('select 1 from card_connect.contacts')).length, 0);
+
+  const [{ pid }] = await rows('select pid from card_connect.pending');
+  await post(env, tap(`save:${pid}`));
+  const texts = sent(calls);
+  assert.ok(texts.some((t) => t.includes('https://wa.me/6591234567?text=')));
+  assert.ok(texts.some((t) => t.startsWith('🔍 <b>Intel')));
+  assert.ok(texts.some((t) => t.includes('what did you two talk about')));
+  assert.equal((await rows('select full_name from card_connect.contacts'))[0].full_name, 'Tan Wei Ming');
+});
+
+test('typed text with no name is turned away; plain chat makes no model call; answers to questions stay answers', async () => {
+  const { env, calls, llm, state } = setup();
+  state.extract = '{"error": "NOT_A_NAMECARD"}';
+  await post(env, text('+65 9123 4567'));
+  assert.match(lastText(calls), /couldn't find a person's name/);
+  assert.equal((await rows('select 1 from card_connect.pending')).length, 0);
+
+  await post(env, text('thanks!'));
+  assert.match(lastText(calls), /paste their details/);
+  assert.equal(llm.length, 1);
+
+  state.extract = JSON.stringify(CARD);
+  await saveCard(env);
+  const before = llm.length;
+  await post(env, text('Met at BNI\nwants a quote by Friday'));
+  assert.equal(llm.length, before, 'an answer to the topic question is not read as a contact');
+  assert.equal((await rows('select topic from card_connect.contacts'))[0].topic, 'Met at BNI\nwants a quote by Friday');
+});
+
+test('text after Add back side merges into the pending card', async () => {
+  const { env, calls, state } = setup();
+  await post(env, photo());
+  const [{ pid }] = await rows('select pid from card_connect.pending');
+  await post(env, tap(`back:${pid}`));
+  state.extract = JSON.stringify({ phones: ['+65 6123 4567'] });
+  await post(env, text('Office line +65 6123 4567'));
+  assert.match(lastText(calls), /Details added/);
+  assert.match(lastText(calls), /Tan Wei Ming/);
+  const [{ card }] = await rows('select card from card_connect.pending');
+  const parsed = typeof card === 'string' ? JSON.parse(card) : card;
+  assert.equal(parsed._awaiting_back, undefined);
+  assert.deepEqual(parsed.phones, ['+65 9123 4567', '+65 6123 4567']);
+});
+
+test('over-long pasted text is turned away without a model call', async () => {
+  const { env, calls, llm } = setup();
+  await post(env, text('Tan Wei Ming\n' + 'x'.repeat(3100)));
+  assert.match(lastText(calls), /a lot of text/);
+  assert.equal(llm.length, 0);
+});
