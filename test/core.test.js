@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   codeBlock, coerceJson, contactContext, contactKeyboard, copyButton, copyKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder, googleContactUrl, greetingText,
-  intelContext, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, whatsappLink
+  intelContext, looksLikeContactText, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, whatsappLink
 } from '../core.js';
 import { personBody } from '../google.js';
 
@@ -168,4 +168,13 @@ test('Google person body: title-only org, junk website and bad emails are droppe
   assert.deepEqual(body.emailAddresses, [{ value: 'sales@customtrea.com' }]);
   assert.deepEqual(body.urls, [{ value: 'https://shopwith-trea.com' }]);
   assert.equal(personBody({ full_name: 'X', website: 'not a url' }).urls, undefined);
+});
+
+test('looksLikeContactText: contact signals pass, plain chat does not', () => {
+  for (const t of ['Tan Wei Ming, CTO, +65 9123 4567', 'tan@acme.sg', 'Tan Wei Ming www.acme.sg', 'Tan Wei Ming\nCTO, Acme', '9123 4567 Tan', 'linkedin.com/in/tan']) {
+    assert.equal(looksLikeContactText(t), true, t);
+  }
+  for (const t of ['just chatting', 'thanks!', '', '   ', 'meet at 3pm on the 12th', 'call 1234']) {
+    assert.equal(looksLikeContactText(t), false, t);
+  }
 });

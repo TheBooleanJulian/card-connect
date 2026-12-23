@@ -82,6 +82,19 @@ export function normaliseSide(data) {
   return Object.keys(side).length ? side : null;
 }
 
+// Typed or pasted contact details (no photo). A message only goes to the model when it carries a sign of contact
+// details: an email, a phone-like run of 7+ digits, a web or LinkedIn address, or two or more lines (an email
+// signature, a name above a title). Plain chat like "thanks!" gets the usual hint without a model call.
+export const MAX_CONTACT_TEXT = 3000;
+export function looksLikeContactText(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(t)) return true;
+  if (/https?:\/\/|www\.|linkedin\.com/i.test(t)) return true;
+  if ((t.match(/\+?\d[\d\s().-]*\d/g) || []).some((run) => run.replace(/\D/g, '').length >= 7)) return true;
+  return t.split('\n').filter((line) => line.trim()).length >= 2;
+}
+
 // Merge a card's back side into its front: front text wins, back fills gaps; phones/emails are unioned.
 export function mergeCardSides(front, back) {
   const merged = { ...front };
