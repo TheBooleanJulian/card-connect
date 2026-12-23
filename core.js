@@ -64,6 +64,51 @@ export function normaliseCard(data) {
   return card.full_name ? card : null;
 }
 
+// One side of a double-sided card: same coercion as normaliseCard, but a back side often has no name,
+// so any usable field counts. Returns null when nothing usable was read.
+export function normaliseSide(data) {
+  if (!data || data.error) return null;
+  const side = {};
+  for (const field of TEXT_FIELDS) {
+    if (scalar(data[field])) side[field] = String(data[field]).trim();
+  }
+  for (const field of LIST_FIELDS) {
+    const value = scalar(data[field]) ? [data[field]] : data[field];
+    if (Array.isArray(value)) {
+      const items = value.filter(scalar).map((v) => String(v).trim());
+      if (items.length) side[field] = items;
+    }
+  }
+  return Object.keys(side).length ? side : null;
+}
+
+// Typed or pasted contact details (no photo). A message only goes to the model when it carries a sign of contact
+// details: an email, a phone-like run of 7+ digits, a web or LinkedIn address, or two or more lines (an email
+// signature, a name above a title). Plain chat like "thanks!" gets the usual hint without a model call.
+export const MAX_CONTACT_TEXT = 3000;
+export function looksLikeContactText(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(t)) return true;
+  if (/https?:\/\/|www\.|linkedin\.com/i.test(t)) return true;
+  if ((t.match(/\+?\d[\d\s().-]*\d/g) || []).some((run) => run.replace(/\D/g, '').length >= 7)) return true;
+  return t.split('\n').filter((line) => line.trim()).length >= 2;
+}
+
+// Merge a card's back side into its front: front text wins, back fills gaps; phones/emails are unioned.
+export function mergeCardSides(front, back) {
+  const merged = { ...front };
+  for (const field of TEXT_FIELDS) {
+    if (!merged[field] && back[field]) merged[field] = back[field];
+  }
+  for (const field of LIST_FIELDS) {
+    const seen = new Set((merged[field] || []).map((v) => v.toLowerCase()));
+    const extra = (back[field] || []).filter((v) => !seen.has(v.toLowerCase()));
+    if (extra.length) merged[field] = [...(merged[field] || []), ...extra];
+  }
+  return merged;
+}
+
 // ── time ───────────────────────────────────────────────────────────────────
 
 const DAY_MS = 86400000;
@@ -93,16 +138,34 @@ function ago(date, now) {
 
 export const roleLine = (c) => [c.title, c.organization].filter(Boolean).join(' — ');
 
+// The DB driver can hand jsonb back as a JSON string rather than a parsed value; coerce before use.
+// A string iterated as a list prints one character per line ("📞 [" / "📞 ]"), and a string card loses every field.
+export function coerceJson(value) {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+
+const asList = (v) => {
+  const parsed = coerceJson(v);
+  return Array.isArray(parsed) ? parsed : [];
+};
+
 // What was read off the card, shown before anything is saved.
 export function formatCardSummary(card) {
   const lines = [`📇 <b>${esc(card.full_name || 'Unknown name')}</b>`];
   if (roleLine(card)) lines.push(esc(roleLine(card)));
-  for (const p of card.phones || []) lines.push(`📞 ${esc(p)}`);
-  for (const e of card.emails || []) lines.push(`✉️ ${esc(e)}`);
+  for (const p of asList(card.phones)) lines.push(`📞 ${esc(p)}`);
+  for (const e of asList(card.emails)) lines.push(`✉️ ${esc(e)}`);
   if (card.website) lines.push(`🌐 ${esc(card.website)}`);
   if (card.address) lines.push(`📍 ${esc(card.address)}`);
   if (card.linkedin) lines.push(`🔗 ${esc(card.linkedin)}`);
   return lines.join('\n');
+}
+
+// Google Contacts web link for a saved person: resourceName "people/c123" -> contacts.google.com/person/c123
+export function googleContactUrl(resourceName) {
+  const id = String(resourceName || '').replace(/^people\//, '');
+  return id ? `https://contacts.google.com/person/${id}` : null;
 }
 
 const painPoints = (contact) =>
@@ -115,6 +178,8 @@ export function formatContact(contact, now = new Date()) {
     if (contact[key]) lines.push(`📝 <b>${label}:</b> ${esc(contact[key])}`);
   }
   if (contact.is_vip) lines.push('🌟 VIP');
+  const gUrl = googleContactUrl(contact.google_resource_name);
+  if (gUrl) lines.push(`👤 <a href="${esc(gUrl)}">Open in Contacts</a>`);
 
   const stage = contact.stage || 'new';
   lines.push('', `📊 Stage: ${STAGE_LABEL[stage] || esc(stage)}`);
@@ -150,7 +215,7 @@ export function formatReminder(contact, now = new Date()) {
     lines.push('', `🎯 <b>${esc(top.pain)}</b>`);
     if (top.opportunity) lines.push(`💡 ${esc(top.opportunity)}`);
   }
-  if (contact.followup_opener) lines.push('', '✉️ <b>Suggested opener</b>', `<i>${esc(contact.followup_opener)}</i>`);
+  if (contact.followup_opener) lines.push('', '✉️ <b>Suggested opener</b> (tap to copy)', codeBlock(contact.followup_opener));
   return lines.join('\n');
 }
 
@@ -182,13 +247,29 @@ export const contactLines = (contacts) =>
     `• <b>${esc(c.full_name || 'Unknown')}</b>${c.organization ? ` — ${esc(c.organization)}` : ''} ${STAGE_LABEL[c.stage] || ''} <code>${esc(c.id)}</code>`);
 
 // wa.me click-to-chat link with a greeting pre-filled, or null when the number is too short to be real.
+export function greetingText(name) {
+  const first = String(name || '').trim().split(/\s+/)[0];
+  return first ? `Hi ${first}, great meeting you — this is Julian!` : 'Hi, great meeting you!';
+}
+
 export function whatsappLink(phone, name) {
   const digits = String(phone || '').replace(/\D/g, '');
   if (digits.length < 8) return null;
-  const first = String(name || '').trim().split(/\s+/)[0];
-  const greeting = first ? `Hi ${first}, great meeting you — this is Julian!` : 'Hi, great meeting you!';
-  return `https://wa.me/${digits}?text=${encodeURIComponent(greeting)}`;
+  return `https://wa.me/${digits}?text=${encodeURIComponent(greetingText(name))}`;
 }
+
+// Telegram copy-to-clipboard: an inline button with copy_text (Bot API caps it at 256 chars),
+// plus a <pre> block so longer drafts still copy cleanly with a tap/long-press.
+export const COPY_TEXT_MAX = 256;
+export function copyButton(text, label = '📋 Copy message') {
+  const t = String(text || '');
+  return t && t.length <= COPY_TEXT_MAX ? { text: label, copy_text: { text: t } } : null;
+}
+export function copyKeyboard(text, label) {
+  const btn = copyButton(text, label);
+  return btn ? { inline_keyboard: [[btn]] } : undefined;
+}
+export const codeBlock = (text) => `<pre>${esc(text)}</pre>`;
 
 // Stage buttons (current one ticked) + notes / intel / snooze / delete.
 export function contactKeyboard(id, stage) {
@@ -287,7 +368,7 @@ export function formatIntel(result, name) {
     });
   }
 
-  if (result.follow_up_opener) lines.push('', '✉️ <b>Suggested opener</b>', `<i>${esc(result.follow_up_opener)}</i>`);
+  if (result.follow_up_opener) lines.push('', '✉️ <b>Suggested opener</b> (tap to copy)', codeBlock(result.follow_up_opener));
 
   const url = String(result.linkedin_url || '');
   if (url.startsWith('https://')) lines.push('', `🔗 <a href="${esc(url)}">LinkedIn profile</a>`);

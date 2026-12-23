@@ -15,12 +15,12 @@
 
 import { log, api, verifyWebhook, parseCommand, healthz, statusPage, serveBrand } from 'thebooleanjulian-bot-core';
 import { withDb, dbCheck } from 'thebooleanjulian-bot-core/db';
-import { createContact, isLinked } from './google.js';
-import { DRAFTS, EXTRACT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
+import { checkLink, createContact, isLinked } from './google.js';
+import { DRAFTS, EXTRACT_SIDE_SYSTEM, EXTRACT_SYSTEM, EXTRACT_TEXT_SYSTEM, INTEL_SYSTEM } from './prompts.js';
 import {
   ACTIVE_STAGES, FOLLOWUP_DAYS, LINKEDIN_NUDGE_DAYS, SECOND_TOUCH_DAYS, SECOND_TOUCH_STAGES, SNOOZE_DAYS, STAGES, STAGE_LABEL,
-  contactContext, contactKeyboard, contactLines, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel,
-  formatPipeline, formatReminder, intelContext, normaliseCard, parseJson, parseSearchResults, searchQuery, whatsappLink
+  codeBlock, coerceJson, contactContext, contactKeyboard, copyKeyboard, esc, finaliseIntel, formatCardSummary, formatContact, formatIntel, googleContactUrl, greetingText,
+  formatPipeline, formatReminder, intelContext, looksLikeContactText, MAX_CONTACT_TEXT, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, searchQuery, whatsappLink
 } from './core.js';
 
 const SERVICE = 'card-connect';
@@ -36,6 +36,8 @@ const HELP_TEXT =
   '3️⃣ Save the contact and hand you a WhatsApp link with a greeting pre-filled — you tap it to actually send\n' +
   '4️⃣ Research them and suggest pain points and an opener\n' +
   '5️⃣ Draft your follow-ups and remind you when each is due\n\n' +
+  'No card? Type or paste their details instead (name plus a phone, email or company — an email signature works) ' +
+  'and I\'ll do the same.\n\n' +
   '<b>Commands</b>\n' +
   '/pipeline — contacts by stage\n' +
   '/followups — follow-ups that are due now\n' +
@@ -43,6 +45,7 @@ const HELP_TEXT =
   '/search &lt;text&gt; — find by name, company, email, phone or notes\n' +
   "/show &lt;id&gt; — a contact's card and buttons\n" +
   '/delete &lt;id&gt; — delete a contact\n' +
+  '/backfill_google — push contacts saved while Google was unlinked into Google Contacts\n' +
   '/cancel — discard pending cards / stop the current questions\n\n' +
   'Nothing is ever sent to your contacts automatically.\n\n' +
   '⏰ Reminders arrive daily at 09:00 (Singapore time).';
@@ -88,6 +91,26 @@ async function extractCard(env, dataUrl) {
   return normaliseCard(parseJson(reply)); // null = not a name card
 }
 
+// Typed or pasted details: the same JSON as a card read. `side` reads leniently (no name needed), for text
+// pasted after "Add back side".
+async function extractText(env, text, { side = false } = {}) {
+  const reply = await llm(env, 'card-extract', [
+    { role: 'system', content: EXTRACT_TEXT_SYSTEM },
+    { role: 'user', content: `Extract the contact details from this text:\n\n${text}` }
+  ], { maxTokens: 1024 });
+  const data = parseJson(reply);
+  return side ? normaliseSide(data) : normaliseCard(data); // null = no usable contact
+}
+
+// A card's back side: same read, but no name required — backs often carry only contact details or a QR-side blurb.
+async function extractSide(env, dataUrl) {
+  const reply = await llm(env, 'card-extract', [
+    { role: 'system', content: EXTRACT_SIDE_SYSTEM },
+    { role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl } }, { type: 'text', text: 'Extract the contact details from this side of a name card.' }] }
+  ], { maxTokens: 1024 });
+  return normaliseSide(parseJson(reply)); // null = nothing usable on this side
+}
+
 // One Google search via Serper.dev, only when SERPER_API_KEY is set. LinkedIn itself is never fetched.
 async function searchPerson(env, contact) {
   const q = searchQuery(contact);
@@ -118,7 +141,8 @@ async function research(env, contact) {
 
 // ── storage (schema card_connect) ──────────────────────────────────────────
 const q = (env, fn) => withDb(env, null, fn);
-const row = (r) => (r ? { ...r, id: Number(r.id) } : null); // bigint arrives as a string
+// bigint arrives as a string, and jsonb can arrive as a JSON string too — coerce both at the boundary.
+const row = (r) => (r ? { ...r, id: Number(r.id), phones: coerceJson(r.phones), emails: coerceJson(r.emails), intel: coerceJson(r.intel) } : null);
 const one = async (p) => row((await p)[0]);
 const many = async (p) => (await p).map(row);
 const jsonb = (v) => (v == null ? null : JSON.stringify(v));
@@ -160,7 +184,7 @@ const store = {
   snooze: (env, id) => q(env, (sql) => sql`
     update card_connect.contacts set next_followup_at = now() + ${SNOOZE_DAYS}::int * interval '1 day' where id = ${id}`),
   remove: async (env, id, chatId) => (await q(env, (sql) => sql`
-    delete from card_connect.contacts where id = ${id} and chat_id = ${String(chatId)} returning id`)).length > 0,
+    delete from card_connect.contacts where id = ${id} and chat_id = ${String(chatId)} returning id, google_resource_name`))[0] ?? null,
   list: (env, chatId) => many(q(env, (sql) => sql`
     select * from card_connect.contacts where chat_id = ${String(chatId)} order by id desc limit 10`)),
   search: (env, chatId, text) => {
@@ -185,11 +209,35 @@ const store = {
   clearLinkedin: (env, id) => q(env, (sql) => sql`update card_connect.contacts set linkedin_nudge_at = null where id = ${id}`),
   clearSecondTouch: (env, id) => q(env, (sql) => sql`update card_connect.contacts set second_touch_at = null where id = ${id}`),
 
+  // Saved while Google was unlinked (or its push failed): google_resource_name is still null.
+  unlinkedGoogle: (env, chatId) => many(q(env, (sql) => sql`
+    select * from card_connect.contacts where chat_id = ${String(chatId)} and google_resource_name is null order by id asc limit 200`)),
+  googleLinkedCount: async (env, chatId) => Number((await q(env, (sql) => sql`
+    select count(*) as n from card_connect.contacts where chat_id = ${String(chatId)} and google_resource_name is not null`))[0].n),
+  setGoogleResource: (env, id, resourceName) => q(env, (sql) => sql`
+    update card_connect.contacts set google_resource_name = ${resourceName} where id = ${id}`),
+
   putPending: (env, pid, chatId, card) => q(env, (sql) => sql`
     insert into card_connect.pending (pid, chat_id, card) values (${pid}, ${String(chatId)}, ${jsonb(card)}::jsonb)`),
-  takePending: async (env, pid, chatId) => (await q(env, (sql) => sql`
-    delete from card_connect.pending where pid = ${pid} and chat_id = ${String(chatId)} returning card`))[0]?.card ?? null,
+  takePending: async (env, pid, chatId) => coerceJson((await q(env, (sql) => sql`
+    delete from card_connect.pending where pid = ${pid} and chat_id = ${String(chatId)} returning card`))[0]?.card ?? null),
   clearPending: (env, chatId) => q(env, (sql) => sql`delete from card_connect.pending where chat_id = ${String(chatId)}`),
+  getPending: async (env, pid, chatId) => coerceJson((await q(env, (sql) => sql`
+    select card from card_connect.pending where pid = ${pid} and chat_id = ${String(chatId)}`))[0]?.card ?? null),
+  updatePending: (env, pid, chatId, card) => q(env, (sql) => sql`
+    update card_connect.pending set card = ${jsonb(card)}::jsonb where pid = ${pid} and chat_id = ${String(chatId)}`),
+  // The pending card whose owner tapped "Add back side" (flag lives in the card JSON; no schema change needed).
+  // Checked in JS after coerceJson so it holds however the driver returns jsonb.
+  awaitingBack: async (env, chatId) => {
+    const rows = await q(env, (sql) => sql`
+      select pid, card from card_connect.pending
+      where chat_id = ${String(chatId)} order by created_at desc`);
+    for (const r of rows) {
+      const card = coerceJson(r.card);
+      if (card && typeof card === 'object' && card._awaiting_back) return { pid: r.pid, card };
+    }
+    return null;
+  },
 
   setConv: (env, chatId, contactId, step) => q(env, (sql) => sql`
     insert into card_connect.conversations (chat_id, contact_id, step) values (${String(chatId)}, ${contactId}, ${step})
@@ -233,6 +281,8 @@ async function fileDataUrl(env, fileId, mime = 'image/jpeg') {
 // ── card photo -> confirm ──────────────────────────────────────────────────
 async function onImage(env, msg) {
   const chatId = msg.chat.id;
+  const waiting = await store.awaitingBack(env, chatId);
+  if (waiting) return onBackImage(env, msg, waiting);
   let fileId, mime = 'image/jpeg';
   if (msg.photo?.length) {
     fileId = msg.photo[msg.photo.length - 1].file_id; // largest size; Telegram has already compressed it
@@ -261,10 +311,88 @@ async function onImage(env, msg) {
   const pid = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
   await store.putPending(env, pid, chatId, card);
   await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
-  return send(env, chatId, `Here's what I read:\n\n${formatCardSummary(card)}\n\nSave this contact?`, {
-    ...HTML,
-    reply_markup: { inline_keyboard: [[{ text: '✅ Save contact', callback_data: `save:${pid}` }, { text: '❌ Discard', callback_data: `discard:${pid}` }]] }
-  });
+  return send(env, chatId, `Here's what I read:\n\n${formatCardSummary(card)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(pid) });
+}
+
+// ── typed / pasted details -> confirm (the same pending card, buttons and save path as a photo) ─────────
+async function onContactText(env, msg, text) {
+  const chatId = msg.chat.id;
+  if (text.length > MAX_CONTACT_TEXT) {
+    return send(env, chatId, "That's a lot of text for one contact — paste just their details (name, company, role, phone, email).");
+  }
+  const waiting = await store.awaitingBack(env, chatId);
+  if (waiting) return onBackText(env, chatId, text, waiting);
+
+  const status = await send(env, chatId, 'Reading those details... 🔍');
+  const done = (reply) => api(env, 'editMessageText', { chat_id: chatId, message_id: status.message_id, text: reply }).catch(() => {});
+
+  let card;
+  try {
+    card = await extractText(env, text);
+  } catch (err) {
+    log.error('text extraction failed', { error: err.message });
+    return done(err.message.startsWith('gateway')
+      ? `I couldn't reach the model to read those details (${err.message}). Try again in a bit.`
+      : "I couldn't make sense of those details — mind sending them again, or a photo of their card?");
+  }
+  if (!card) return done("I couldn't find a person's name in that — include their name with the phone, email or company, or send a photo of their card.");
+
+  const pid = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+  await store.putPending(env, pid, chatId, card);
+  await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+  return send(env, chatId, `Here's what I read:\n\n${formatCardSummary(card)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(pid) });
+}
+
+// Text after "Add back side": read leniently and merge into the pending card, like a back-side photo.
+async function onBackText(env, chatId, text, waiting) {
+  const status = await send(env, chatId, 'Reading those details... 🔍');
+  const done = (reply) => api(env, 'editMessageText', { chat_id: chatId, message_id: status.message_id, text: reply }).catch(() => {});
+
+  let side;
+  try {
+    side = await extractText(env, text, { side: true });
+  } catch (err) {
+    log.error('back-side text extraction failed', { error: err.message });
+    return done("I couldn't read those details — try again, or tap Save on the card above to keep what's there.");
+  }
+  if (!side) return done("I couldn't find contact details in that — try again, or tap Save on the card above to keep what's there.");
+
+  const merged = mergeCardSides(waiting.card, side);
+  delete merged._awaiting_back;
+  await store.updatePending(env, waiting.pid, chatId, merged);
+  await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+  return send(env, chatId, `Details added 🔄 Here's the combined read:\n\n${formatCardSummary(merged)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(waiting.pid) });
+}
+
+const pendingKeyboard = (pid) => ({
+  inline_keyboard: [
+    [{ text: '✅ Save contact', callback_data: `save:${pid}` }, { text: '❌ Discard', callback_data: `discard:${pid}` }],
+    [{ text: '🔄 Add back side', callback_data: `back:${pid}` }]
+  ]
+});
+
+// The photo after "Add back side": read it leniently (backs may have no name) and merge into the pending card.
+async function onBackImage(env, msg, waiting) {
+  const chatId = msg.chat.id;
+  const fileId = msg.photo?.length ? msg.photo[msg.photo.length - 1].file_id : msg.document.file_id;
+  const mime = msg.photo?.length ? 'image/jpeg' : msg.document.mime_type;
+  const status = await send(env, chatId, 'Reading the back side... 🔍');
+  const done = (text) => api(env, 'editMessageText', { chat_id: chatId, message_id: status.message_id, text }).catch(() => {});
+
+  let side;
+  try {
+    side = await extractSide(env, await fileDataUrl(env, fileId, mime));
+  } catch (err) {
+    log.error('back-side extraction failed', { error: err.message });
+    return done("I couldn't read that side — try a clearer photo, or tap Save on the card above to keep just the front.");
+  }
+  if (!side) return done("I couldn't find contact details on that side — try a clearer photo, or tap Save on the card above to keep just the front.");
+
+  const merged = mergeCardSides(waiting.card, side);
+  delete merged._awaiting_back;
+  await store.updatePending(env, waiting.pid, chatId, merged);
+  await api(env, 'deleteMessage', { chat_id: chatId, message_id: status.message_id }).catch(() => {});
+  return send(env, chatId, `Back side added 🔄 Here's the combined read:\n\n${formatCardSummary(merged)}\n\nSave this contact?`, { ...HTML, reply_markup: pendingKeyboard(waiting.pid) });
 }
 
 // ── save -> intel -> meeting notes -> first draft ──────────────────────────
@@ -281,15 +409,18 @@ async function onSave(env, cb, pid) {
       where = "Saved to Google Contacts and the bot's CRM.";
     } catch (err) {
       log.error('google contact failed', { error: err.message });
-      where = "Saved to the bot's CRM. ⚠️ Google Contacts refused it — the linked account may need re-authorising.";
+      where = `Saved to the bot's CRM. ⚠️ Google Contacts refused it: ${String(err.message).slice(0, 160)} — run /backfill_google to retry.`;
     }
   }
 
   const contact = await store.save(env, chatId, card, resourceName);
   const wa = (card.phones || []).map((p) => whatsappLink(p, card.full_name)).find(Boolean);
+  const gUrl = googleContactUrl(resourceName);
   await edit(env, cb,
     `✅ <b>${esc(card.full_name)}</b> — ${where}\n\n` +
-    (wa ? `💬 <a href="${esc(wa)}">Tap to send a WhatsApp hi</a>` : '<i>No usable phone number found for a WhatsApp link.</i>'), HTML);
+    (wa ? `💬 <a href="${esc(wa)}">Tap to send a WhatsApp hi</a>` : '<i>No usable phone number found for a WhatsApp link.</i>') +
+    (gUrl ? `\n👤 <a href="${esc(gUrl)}">Open in Contacts</a>` : ''),
+    { ...HTML, reply_markup: wa ? copyKeyboard(greetingText(card.full_name), '📋 Copy greeting') : undefined });
   await sendContact(env, chatId, contact);
 
   // Saving the next card of a stack restarts the questions for that card.
@@ -315,26 +446,29 @@ async function sendIntel(env, chatId, contact) {
     followup_opener: result.follow_up_opener ? String(result.follow_up_opener) : null,
     linkedin: !contact.linkedin && result.linkedin_url ? result.linkedin_url : null
   });
-  return send(env, chatId, formatIntel(result, name), HTML);
+  return send(env, chatId, formatIntel(result, name), { ...HTML, reply_markup: result.follow_up_opener ? copyKeyboard(String(result.follow_up_opener), '📋 Copy opener') : undefined });
 }
 
 async function sendFirstDraft(env, chatId, contact) {
   const name = esc(contact.full_name || 'them');
-  let text;
+  let text, copyText = null;
   try {
     if (contact.is_vip) {
       const [note, ask] = await Promise.all([draft(env, 'vip', contact), draft(env, 'secondMeeting', contact)]);
       text = `🌟 <b>VIP path for ${name}</b>\n\n` +
         'Skip email — send this as a handwritten note or a LinkedIn voice-note script (3-2-1 rule):\n\n' +
-        `${esc(note)}\n\nWhen you're ready to ask for a second meeting, use something like:\n\n${esc(ask)}`;
+        `${codeBlock(note)}\n\nWhen you're ready to ask for a second meeting, use something like:\n\n${codeBlock(ask)}`;
+      copyText = note;
     } else {
-      text = `📧 <b>Follow-up draft for ${name}</b> (send within 24h):\n\n${esc(await draft(env, 'first', contact))}`;
+      const body = await draft(env, 'first', contact);
+      text = `📧 <b>Follow-up draft for ${name}</b> (send within 24h):\n\n${codeBlock(body)}`;
+      copyText = body;
     }
   } catch (err) {
     log.error('first draft failed', { contact: contact.id, error: err.message });
     text = "Saved your notes, but couldn't draft the follow-up message right now.";
   }
-  return send(env, chatId, text, HTML);
+  return send(env, chatId, text, { ...HTML, reply_markup: copyText ? copyKeyboard(copyText) : undefined });
 }
 
 // The questions after a save, one step per message: topic -> request -> voice -> vip (buttons).
@@ -399,18 +533,20 @@ async function sendNudge(env, contact, kind) {
   const stage = contact.stage || 'new';
   if (kind === 'linkedin') {
     if (ACTIVE_STAGES.includes(stage)) {
+      const body = await draft(env, 'linkedin', contact);
       await send(env, contact.chat_id,
         `👀 <b>Day ${LINKEDIN_NUDGE_DAYS} nudge — ${name}</b>\n\n` +
         'Visit their LinkedIn, watch/read a recent post first, then comment something like:\n\n' +
-        esc(await draft(env, 'linkedin', contact)), HTML);
+        codeBlock(body), { ...HTML, reply_markup: copyKeyboard(body) });
     }
     return store.clearLinkedin(env, contact.id);
   }
   if (SECOND_TOUCH_STAGES.includes(stage)) {
+    const body = await draft(env, 'secondTouch', contact);
     await send(env, contact.chat_id,
       `🔁 <b>Day ${SECOND_TOUCH_DAYS} check-in — ${name}</b>\n\n` +
       'No reply yet? Send this instead of "just circling back":\n\n' +
-      esc(await draft(env, 'secondTouch', contact)), HTML);
+      codeBlock(body), { ...HTML, reply_markup: copyKeyboard(body) });
   }
   return store.clearSecondTouch(env, contact.id);
 }
@@ -442,6 +578,36 @@ export async function runReminders(env) {
 // ── commands, buttons, text ────────────────────────────────────────────────
 const idArg = (text) => (/^\d{1,15}$/.test(String(text || '').trim()) ? Number(String(text).trim()) : null);
 
+// Push every contact in this chat that never reached Google Contacts (saved while unlinked, or its push
+// failed). Idempotent: a contact with a google_resource_name is never selected, so re-running only
+// retries what is still missing. Owner-only via the same allow-list as every other command.
+async function backfillGoogle(env, chatId) {
+  if (!isLinked(env)) {
+    return send(env, chatId, "Google Contacts isn't linked yet, so there's nothing to backfill into. Link it first (README: \"Google Contacts setup\"), then run /backfill_google again — contacts saved meanwhile are safe in the bot's CRM.");
+  }
+  const pending = await store.unlinkedGoogle(env, chatId);
+  const skipped = await store.googleLinkedCount(env, chatId);
+  if (!pending.length) {
+    return send(env, chatId, `✅ Nothing to backfill — all ${skipped} contact${skipped === 1 ? '' : 's'} in this chat ${skipped === 1 ? 'is' : 'are'} already in Google Contacts.`);
+  }
+  let pushed = 0, failed = 0, firstError = '';
+  for (const contact of pending) {
+    try {
+      const resourceName = await createContact(env, contact);
+      if (!resourceName) throw new Error('Google returned no resource name');
+      await store.setGoogleResource(env, contact.id, resourceName);
+      pushed++;
+    } catch (err) {
+      log.error('google backfill failed', { contact: contact.id, error: err.message });
+      if (!firstError) firstError = String(err.message).slice(0, 160);
+      failed++;
+    }
+  }
+  return send(env, chatId,
+    `📇 Google backfill done: ${pushed} pushed, ${failed} failed, ${skipped} skipped (already in Google Contacts).` +
+    (failed ? `\nFirst failure: ${firstError}\nFailed contacts stay unlinked — fix the cause and run /backfill_google again; linked contacts are never pushed twice.` : ''));
+}
+
 async function onCommand(env, msg, cmd) {
   const chatId = msg.chat.id;
   switch (cmd.name) {
@@ -468,13 +634,23 @@ async function onCommand(env, msg, cmd) {
     case 'list': {
       const contacts = await store.list(env, chatId);
       if (!contacts.length) return send(env, chatId, NO_CONTACTS);
-      return send(env, chatId, [`📋 <b>Recent contacts</b> (${contacts.length} shown) — /show &lt;id&gt; for details\n`, ...contactLines(contacts)].join('\n'), HTML);
+      const buttons = contacts.map((c) => [{
+        text: `📇 ${String(c.full_name || 'Unknown').slice(0, 40)}${c.organization ? ` — ${String(c.organization).slice(0, 30)}` : ''}`,
+        callback_data: `show:${c.id}`
+      }]);
+      return send(env, chatId, `📋 <b>Recent contacts</b> (${contacts.length} shown) — tap a name for their card and actions`,
+        { ...HTML, reply_markup: { inline_keyboard: buttons } });
     }
     case 'search': {
       if (!cmd.args) return send(env, chatId, 'Usage: /search <name, company, email, phone or note text>');
       const results = await store.search(env, chatId, cmd.args);
       if (!results.length) return send(env, chatId, `🔎 No results for “${cmd.args}”.`);
-      return send(env, chatId, [`🔎 <b>Results for “${esc(cmd.args)}”</b> — /show &lt;id&gt; for details\n`, ...contactLines(results)].join('\n'), HTML);
+      const buttons = results.map((c) => [{
+        text: `📇 ${String(c.full_name || 'Unknown').slice(0, 40)}${c.organization ? ` — ${String(c.organization).slice(0, 30)}` : ''}`,
+        callback_data: `show:${c.id}`
+      }]);
+      return send(env, chatId, `🔎 <b>Results for “${esc(cmd.args)}”</b> — tap a name for their card and actions`,
+        { ...HTML, reply_markup: { inline_keyboard: buttons } });
     }
     case 'show': {
       const id = idArg(cmd.args);
@@ -484,10 +660,18 @@ async function onCommand(env, msg, cmd) {
     case 'delete': {
       const id = idArg(cmd.args);
       if (id == null) return send(env, chatId, 'Usage: /delete <id>');
-      return send(env, chatId, (await store.remove(env, id, chatId))
-        ? `🗑 Contact ${id} deleted from the bot's CRM. (A Google Contact, if one was saved, is untouched.)`
-        : '❌ No contact with that id.');
+      const removed = await store.remove(env, id, chatId);
+      if (!removed) return send(env, chatId, '❌ No contact with that id.');
+      const gUrl = googleContactUrl(removed.google_resource_name);
+      return send(env, chatId,
+        `🗑 Contact ${id} deleted from the bot's CRM.` +
+        (gUrl
+          ? `\n👤 Its Google Contact is untouched — <a href="${esc(gUrl)}">Open in Contacts</a> to remove it there too.`
+          : ' (No Google Contact was saved for it.)'),
+        gUrl ? HTML : {});
     }
+    case 'backfill_google':
+      return backfillGoogle(env, chatId);
     default:
       return send(env, chatId, "I don't know that command — /help lists what I can do.");
   }
@@ -521,7 +705,8 @@ async function onMessage(env, msg) {
   if (conv?.step === 'topic' || conv?.step === 'request') return advance(env, chatId, conv, text);
   if (conv?.step === 'voice') return send(env, chatId, 'Send a voice memo, or /skip.');
   if (conv?.step === 'vip') return advance(env, chatId, conv, null);
-  return send(env, chatId, "Send me a photo of a business/name card and I'll take it from there! 📇");
+  if (looksLikeContactText(text)) return onContactText(env, msg, text);
+  return send(env, chatId, "Send me a photo of a business/name card, or paste their details (name plus a phone, email or company), and I'll take it from there! 📇");
 }
 
 // save:<pid> | discard:<pid> | vip:yes|no | stage:<id>:<stage> | snooze:<id> | delete:<id> | note:<id> | intel:<id>
@@ -532,6 +717,13 @@ async function onCallback(env, cb) {
   const [action, arg, stage] = String(cb.data || '').split(':');
 
   if (action === 'save') { await answer(env, cb); return onSave(env, cb, arg); }
+  if (action === 'back') {
+    await answer(env, cb);
+    const card = await store.getPending(env, arg, chatId);
+    if (!card) return edit(env, cb, "This card's no longer pending — send a fresh photo to try again.");
+    await store.updatePending(env, arg, chatId, { ...card, _awaiting_back: true });
+    return edit(env, cb, `Here's what I read:\n\n${formatCardSummary(card)}\n\n📷 Send a photo of the back side (or paste the extra details) and I'll merge it in — or tap Save to keep just the front.`, { ...HTML, reply_markup: pendingKeyboard(arg) });
+  }
   if (action === 'discard') {
     await answer(env, cb);
     return edit(env, cb, (await store.takePending(env, arg, chatId)) ? 'Discarded — nothing was saved.' : "This card's no longer pending — send a fresh photo to try again.");
@@ -541,6 +733,7 @@ async function onCallback(env, cb) {
   const id = idArg(arg);
   const contact = id == null ? null : await store.get(env, id, chatId);
   if (!contact) return answer(env, cb, 'That contact no longer exists.', true);
+  if (action === 'show') { await answer(env, cb); return sendContact(env, chatId, contact); }
 
   if (action === 'stage') {
     if (!STAGES.includes(stage)) return answer(env, cb, 'Unknown stage.');
@@ -555,9 +748,13 @@ async function onCallback(env, cb) {
     return answer(env, cb, `😴 Snoozed ${SNOOZE_DAYS} days`);
   }
   if (action === 'delete') {
-    await store.remove(env, id, chatId);
+    const removed = await store.remove(env, id, chatId);
     await answer(env, cb);
-    return edit(env, cb, "🗑 Contact deleted from the bot's CRM.");
+    const gUrl = googleContactUrl(removed?.google_resource_name);
+    return edit(env, cb,
+      "🗑 Contact deleted from the bot's CRM." +
+      (gUrl ? `\n👤 Its Google Contact is untouched — <a href="${esc(gUrl)}">Open in Contacts</a> to remove it there too.` : ''),
+      gUrl ? HTML : {});
   }
   if (action === 'note') {
     await store.setConv(env, chatId, id, 'note');
@@ -589,7 +786,13 @@ export default {
     const brand = serveBrand(request);
     if (brand) return brand;
     if (pathname === '/healthz') {
-      return healthz(env, { checks: { postgres: await dbCheck(env, ctx), gateway: env.LLM ? 'ok' : 'FAIL: LLM binding missing' } });
+      // bot-core healthz fails unless every check is exactly 'ok'. An unlinked Google account is a
+      // supported configuration, so 'not linked' is reported as its own field instead of a check;
+      // a linked-but-broken Google ('FAIL: …') does fail health, so a dead link can't hide again.
+      const google = await checkLink(env);
+      const checks = { postgres: await dbCheck(env, ctx), gateway: env.LLM ? 'ok' : 'FAIL: LLM binding missing' };
+      if (google !== 'not linked') checks.google = google;
+      return healthz(env, { checks, extra: google === 'not linked' ? { google } : {} });
     }
     if (pathname === '/' || pathname === '/status') {
       return statusPage(env, {
@@ -599,8 +802,26 @@ export default {
         description: 'Send a photo of a name card: it is read, saved on your say-so, researched, and followed up through a sales pipeline. Reminders at 09:00 SGT.',
         ok: (await dbCheck(env, ctx)) === 'ok',
         commands: [['/pipeline', 'Contacts by stage'], ['/followups', 'Follow-ups due now'], ['/list', 'Recent contacts'],
-          ['/search <text>', 'Find a contact'], ['/show <id>', "A contact's card"], ['/delete <id>', 'Delete a contact']]
+          ['/search <text>', 'Find a contact'], ['/show <id>', "A contact's card"], ['/delete <id>', 'Delete a contact'],
+          ['/backfill_google', 'Push unlinked contacts to Google Contacts']]
       });
+    }
+    if (pathname === '/setup' && (request.method === 'POST' || request.method === 'GET')) {
+      // Webhook (re)registration, guarded by the SETUP_TOKEN secret. allowed_updates must include
+      // callback_query or the Save/Discard buttons silently do nothing (the 16 Dec 2026 outage:
+      // the webhook had been registered without it, so taps never reached the Worker).
+      const given = request.headers.get('x-setup-token') || '';
+      if (!env.SETUP_TOKEN || given !== env.SETUP_TOKEN) return new Response('forbidden', { status: 403 });
+      if (request.method === 'GET') {
+        return Response.json({ ok: true, webhook: await api(env, 'getWebhookInfo') });
+      }
+      const origin = new URL(request.url).origin;
+      const result = await api(env, 'setWebhook', {
+        url: `${origin}/webhook`,
+        secret_token: env.WEBHOOK_SECRET,
+        allowed_updates: ['message', 'callback_query']
+      });
+      return Response.json({ ok: true, result, webhook: await api(env, 'getWebhookInfo') });
     }
     if (pathname === '/webhook' && request.method === 'POST') {
       if (!verifyWebhook(request, env)) return new Response('forbidden', { status: 403 });

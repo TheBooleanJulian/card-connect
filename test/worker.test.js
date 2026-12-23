@@ -32,7 +32,7 @@ function setup(overrides = {}) {
   const calls = [];
   const llm = [];
   const google = [];
-  const state = { extract: JSON.stringify(CARD), failIntel: false, serper: null };
+  const state = { extract: JSON.stringify(CARD), failIntel: false, serper: null, failGoogleToken: false, failGoogleCreate: false };
   globalThis.fetch = async (url, init = {}) => {
     const u = String(url);
     if (u.includes('api.telegram.org/file/')) return new Response(new Uint8Array([0xff, 0xd8, 0xff]));
@@ -43,8 +43,14 @@ function setup(overrides = {}) {
       return Response.json({ ok: true, result: { message_id: 100 + calls.length } });
     }
     if (u.includes('google.serper.dev')) return Response.json(state.serper || {});
-    if (u.includes('oauth2.googleapis.com')) return Response.json({ access_token: 'tok' });
-    if (u.includes('people.googleapis.com')) { google.push(JSON.parse(init.body)); return Response.json({ resourceName: 'people/c1' }); }
+    if (u.includes('oauth2.googleapis.com')) {
+      return state.failGoogleToken ? Response.json({ error: 'invalid_grant' }, { status: 400 }) : Response.json({ access_token: 'tok' });
+    }
+    if (u.includes('people.googleapis.com')) {
+      if (state.failGoogleCreate) return Response.json({ error: { message: 'backend error' } }, { status: 500 });
+      google.push(JSON.parse(init.body));
+      return Response.json({ resourceName: 'people/c1' });
+    }
     throw new Error(`unexpected fetch ${u}`);
   };
   const env = {
@@ -83,6 +89,43 @@ async function saveCard(env) {
   await post(env, tap(`save:${pid}`));
   return Number((await rows('select id from card_connect.contacts order by id desc limit 1'))[0].id);
 }
+
+test('double-sided card: Add back side merges a nameless back read into the pending card', async () => {
+  const { env, calls, state } = setup();
+  await post(env, photo());
+  const [{ pid }] = await rows('select pid from card_connect.pending');
+  await post(env, tap(`back:${pid}`));
+  assert.match(lastText(calls), /Send a photo of the back side/);
+  state.extract = JSON.stringify({ phones: ['+65 6123 4567'], website: 'acme.sg' });
+  await post(env, photo());
+  assert.match(lastText(calls), /Back side added/);
+  assert.match(lastText(calls), /\+65 6123 4567/);
+  assert.match(lastText(calls), /Tan Wei Ming/);
+  const [{ card }] = await rows('select card from card_connect.pending');
+  const parsed = typeof card === 'string' ? JSON.parse(card) : card;
+  assert.equal(parsed._awaiting_back, undefined);
+  assert.deepEqual(parsed.phones, ['+65 9123 4567', '+65 6123 4567']);
+});
+
+test('/list shows tappable names; tapping one brings up the contact card with actions', async () => {
+  const { env, calls } = setup();
+  const id = await saveCard(env);
+  await post(env, text('/list'));
+  const list = calls.at(-1).body;
+  assert.equal(list.reply_markup.inline_keyboard[0][0].callback_data, `show:${id}`);
+  await post(env, tap(`show:${id}`));
+  assert.match(lastText(calls), /Tan Wei Ming/);
+  assert.ok(calls.at(-1).body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data.startsWith(`stage:${id}:`)));
+});
+
+test('intel message carries a copy button for the suggested opener', async () => {
+  const { env, calls } = setup();
+  await saveCard(env);
+  const intelMsg = calls.find((c) => c.method === 'sendMessage' && c.body.text?.includes('Suggested opener'));
+  assert.ok(intelMsg, 'intel message sent');
+  assert.match(intelMsg.body.text, /<pre>Great meeting you!<\/pre>/);
+  assert.equal(intelMsg.body.reply_markup.inline_keyboard[0][0].copy_text.text, 'Great meeting you!');
+});
 
 test('rejects webhook calls without the secret', async () => {
   const { env, calls } = setup();
@@ -190,6 +233,8 @@ test('with a Google account linked and a search key: contact goes to Google, Lin
   assert.match(llm.find((l) => l.useCase === 'card-intel').body.messages[1].content, /CTO at Acme since 2020/);
   assert.ok(sent(calls).some((t) => t.includes('Saved to Google Contacts')));
   assert.ok(sent(calls).some((t) => t.includes('href="https://sg.linkedin.com/in/tanweiming"')));
+  await post(env, text(`/delete ${c.id}`));
+  assert.match(lastText(calls), /<a href="https:\/\/contacts\.google\.com\/person\/c1">Open in Contacts<\/a>/);
 });
 
 test('VIP path drafts a note and a second-meeting ask; intel failure is reported and can be retried', async () => {
@@ -266,11 +311,12 @@ test('/pipeline, /list, /search, /show, /delete', async () => {
   await post(env, text('/pipeline'));
   assert.match(lastText(calls), /🆕 New — <b>1<\/b>/);
   await post(env, text('/list'));
-  assert.match(lastText(calls), new RegExp(`Tan Wei Ming</b> — Acme &lt;Pte&gt; Ltd 🆕 New <code>${id}</code>`));
+  assert.equal(calls.at(-1).body.reply_markup.inline_keyboard[0][0].callback_data, `show:${id}`);
+  assert.match(calls.at(-1).body.reply_markup.inline_keyboard[0][0].text, /Tan Wei Ming — Acme/);
   await post(env, text('/search acme.sg'));
-  assert.match(lastText(calls), /Tan Wei Ming/);
+  assert.match(calls.at(-1).body.reply_markup.inline_keyboard[0][0].text, /Tan Wei Ming/);
   await post(env, text('/search 9123'));
-  assert.match(lastText(calls), /Tan Wei Ming/);
+  assert.match(calls.at(-1).body.reply_markup.inline_keyboard[0][0].text, /Tan Wei Ming/);
   await post(env, text('/search %'));
   assert.match(lastText(calls), /No results/);
   await post(env, text(`/show ${id}`));
@@ -279,6 +325,7 @@ test('/pipeline, /list, /search, /show, /delete', async () => {
   assert.match(lastText(calls), /Usage: \/show/);
   await post(env, text(`/delete ${id}`));
   assert.match(lastText(calls), /deleted/);
+  assert.match(lastText(calls), /No Google Contact was saved/);
   await post(env, text(`/delete ${id}`));
   assert.match(lastText(calls), /No contact with that id/);
 });
@@ -345,4 +392,161 @@ test('/healthz passes with Postgres and the gateway binding, fails without the b
   assert.equal((await worker.fetch(new Request('https://x/healthz'), { ...env, LLM: undefined }, { waitUntil() {} })).status, 500);
   const page = await worker.fetch(new Request('https://x/'), env, { waitUntil() {} });
   assert.match(await page.text(), /Card Connect/);
+});
+
+const healthzBody = async (env) => {
+  const res = await worker.fetch(new Request('https://x/healthz'), env, { waitUntil() {} });
+  return { status: res.status, body: await res.json() };
+};
+const GOOGLE_ENV = { GOOGLE_TOKEN_JSON: JSON.stringify({ client_id: 'c', client_secret: 's', refresh_token: 'r' }) };
+
+test('/healthz reports an unlinked Google distinctly without failing health', async () => {
+  const { env } = setup();
+  const { status, body } = await healthzBody(env);
+  assert.equal(status, 200);
+  assert.equal(body.status, 'pass');
+  assert.equal(body.google, 'not linked');
+  assert.equal(body.checks.google, undefined);
+});
+
+test('/healthz google check is ok when the refresh succeeds', async () => {
+  const { env } = setup(GOOGLE_ENV);
+  const { status, body } = await healthzBody(env);
+  assert.equal(status, 200);
+  assert.equal(body.checks.google, 'ok');
+  assert.equal(body.google, undefined);
+});
+
+test('/healthz fails when Google is linked but the refresh is rejected', async () => {
+  const { env, state } = setup(GOOGLE_ENV);
+  state.failGoogleToken = true;
+  const { status, body } = await healthzBody(env);
+  assert.equal(status, 500);
+  assert.equal(body.status, 'fail');
+  assert.match(body.checks.google, /^FAIL: Google token refresh failed: 400 invalid_grant$/);
+});
+
+test('/backfill_google explains itself while Google is unlinked', async () => {
+  const { env, calls } = setup();
+  await saveCard(env);
+  await post(env, text('/backfill_google'));
+  assert.match(lastText(calls), /isn't linked yet/);
+  assert.equal((await rows('select google_resource_name from card_connect.contacts'))[0].google_resource_name, null);
+});
+
+test('/backfill_google pushes unlinked contacts once, writes back resource names, and is safe to re-run', async () => {
+  const unlinked = setup();
+  await saveCard(unlinked.env);
+  await saveCard(unlinked.env);
+  assert.equal((await rows('select 1 from card_connect.contacts where google_resource_name is not null')).length, 0);
+
+  const linked = setup(GOOGLE_ENV);
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /2 pushed, 0 failed, 0 skipped/);
+  assert.equal(linked.google.length, 2);
+  assert.equal(linked.google[0].names[0].familyName, 'Ming');
+  const saved = await rows('select google_resource_name from card_connect.contacts order by id');
+  assert.deepEqual(saved.map((r) => r.google_resource_name), ['people/c1', 'people/c1']);
+
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /Nothing to backfill/);
+  assert.equal(linked.google.length, 2); // nothing pushed twice
+});
+
+test('/backfill_google counts already-linked contacts as skipped and leaves failures unlinked for a retry', async () => {
+  // setup() replaces global fetch, so the linked setup comes last: its stub serves the backfill posts.
+  const unlinked = setup();
+  await saveCard(unlinked.env); // saved to the CRM only
+  const linked = setup(GOOGLE_ENV);
+  await saveCard(linked.env); // saved straight to Google: already linked
+
+  linked.state.failGoogleCreate = true;
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /0 pushed, 1 failed, 1 skipped/);
+  assert.equal((await rows('select 1 from card_connect.contacts where google_resource_name is null')).length, 1);
+
+  linked.state.failGoogleCreate = false;
+  await post(linked.env, text('/backfill_google'));
+  assert.match(lastText(linked.calls), /1 pushed, 0 failed, 1 skipped/);
+  assert.equal((await rows('select 1 from card_connect.contacts where google_resource_name is null')).length, 0);
+});
+
+test('/backfill_google is owner-only like every other command', async () => {
+  const { env, calls, google } = setup(GOOGLE_ENV);
+  await post(env, text('/backfill_google', 99));
+  assert.match(lastText(calls), /Not authorised/);
+  assert.equal(google.length, 0);
+});
+
+test('/setup re-registers the webhook with callback_query updates, guarded by SETUP_TOKEN', async () => {
+  const { env, calls } = setup({ SETUP_TOKEN: 'setup-sekret' });
+  const denied = await worker.fetch(new Request('https://x/setup', { method: 'POST' }), env, { waitUntil() {} });
+  assert.equal(denied.status, 403);
+  const ok = await worker.fetch(new Request('https://x/setup', { method: 'POST', headers: { 'x-setup-token': 'setup-sekret' } }), env, { waitUntil() {} });
+  assert.equal(ok.status, 200);
+  const setWebhook = calls.find((c) => c.method === 'setWebhook');
+  assert.deepEqual(setWebhook.body.allowed_updates, ['message', 'callback_query']);
+  assert.equal(setWebhook.body.secret_token, env.WEBHOOK_SECRET);
+});
+
+test('typed contact details -> the same confirm card, through card-extract with a text prompt, then the usual save', async () => {
+  const { env, calls, llm } = setup();
+  await post(env, text('Tan Wei Ming, CTO at Acme, +65 9123 4567, tan@acme.sg'));
+  assert.equal(llm[0].useCase, 'card-extract');
+  assert.match(llm[0].body.messages[0].content, /typed or pasted/);
+  assert.match(llm[0].body.messages[1].content, /Tan Wei Ming, CTO at Acme/);
+  assert.equal(calls.filter((c) => c.method === 'getFile').length, 0);
+  const confirm = calls.at(-1).body;
+  assert.match(confirm.text, /Tan Wei Ming/);
+  assert.equal(confirm.reply_markup.inline_keyboard[0][0].text, '✅ Save contact');
+  assert.equal((await rows('select 1 from card_connect.contacts')).length, 0);
+
+  const [{ pid }] = await rows('select pid from card_connect.pending');
+  await post(env, tap(`save:${pid}`));
+  const texts = sent(calls);
+  assert.ok(texts.some((t) => t.includes('https://wa.me/6591234567?text=')));
+  assert.ok(texts.some((t) => t.startsWith('🔍 <b>Intel')));
+  assert.ok(texts.some((t) => t.includes('what did you two talk about')));
+  assert.equal((await rows('select full_name from card_connect.contacts'))[0].full_name, 'Tan Wei Ming');
+});
+
+test('typed text with no name is turned away; plain chat makes no model call; answers to questions stay answers', async () => {
+  const { env, calls, llm, state } = setup();
+  state.extract = '{"error": "NOT_A_NAMECARD"}';
+  await post(env, text('+65 9123 4567'));
+  assert.match(lastText(calls), /couldn't find a person's name/);
+  assert.equal((await rows('select 1 from card_connect.pending')).length, 0);
+
+  await post(env, text('thanks!'));
+  assert.match(lastText(calls), /paste their details/);
+  assert.equal(llm.length, 1);
+
+  state.extract = JSON.stringify(CARD);
+  await saveCard(env);
+  const before = llm.length;
+  await post(env, text('Met at BNI\nwants a quote by Friday'));
+  assert.equal(llm.length, before, 'an answer to the topic question is not read as a contact');
+  assert.equal((await rows('select topic from card_connect.contacts'))[0].topic, 'Met at BNI\nwants a quote by Friday');
+});
+
+test('text after Add back side merges into the pending card', async () => {
+  const { env, calls, state } = setup();
+  await post(env, photo());
+  const [{ pid }] = await rows('select pid from card_connect.pending');
+  await post(env, tap(`back:${pid}`));
+  state.extract = JSON.stringify({ phones: ['+65 6123 4567'] });
+  await post(env, text('Office line +65 6123 4567'));
+  assert.match(lastText(calls), /Details added/);
+  assert.match(lastText(calls), /Tan Wei Ming/);
+  const [{ card }] = await rows('select card from card_connect.pending');
+  const parsed = typeof card === 'string' ? JSON.parse(card) : card;
+  assert.equal(parsed._awaiting_back, undefined);
+  assert.deepEqual(parsed.phones, ['+65 9123 4567', '+65 6123 4567']);
+});
+
+test('over-long pasted text is turned away without a model call', async () => {
+  const { env, calls, llm } = setup();
+  await post(env, text('Tan Wei Ming\n' + 'x'.repeat(3100)));
+  assert.match(lastText(calls), /a lot of text/);
+  assert.equal(llm.length, 0);
 });

@@ -2,10 +2,60 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  contactContext, contactKeyboard, describeDue, finaliseIntel, formatContact, formatIntel, formatPipeline, formatReminder,
-  intelContext, normaliseCard, parseJson, parseSearchResults, whatsappLink
+  codeBlock, coerceJson, contactContext, contactKeyboard, copyButton, copyKeyboard, describeDue, finaliseIntel, formatCardSummary, formatContact, formatIntel, formatPipeline, formatReminder, googleContactUrl, greetingText,
+  intelContext, looksLikeContactText, mergeCardSides, normaliseCard, normaliseSide, parseJson, parseSearchResults, whatsappLink
 } from '../core.js';
 import { personBody } from '../google.js';
+
+test('coerceJson parses jsonb strings, passes values through', () => {
+  assert.deepEqual(coerceJson('["+6591234567"]'), ['+6591234567']);
+  assert.deepEqual(coerceJson('{"full_name":"Tan"}'), { full_name: 'Tan' });
+  assert.deepEqual(coerceJson(['a']), ['a']);
+  assert.equal(coerceJson(null), null);
+  assert.equal(coerceJson('not json'), 'not json');
+});
+
+test('normaliseSide accepts a nameless back side, rejects empties', () => {
+  assert.deepEqual(normaliseSide({ phones: ['+65 6123 4567'], website: 'acme.sg' }), { phones: ['+65 6123 4567'], website: 'acme.sg' });
+  assert.equal(normaliseSide({ error: 'NOT_A_NAMECARD' }), null);
+  assert.equal(normaliseSide({}), null);
+  assert.equal(normaliseSide({ phones: [] }), null);
+});
+
+test('mergeCardSides: front wins, back fills gaps, lists union', () => {
+  const front = { full_name: 'Tan Wei Ming', organization: 'Acme', phones: ['+65 9123 4567'], emails: ['tan@acme.sg'] };
+  const back = { full_name: 'Wei Ming Tan', title: 'Director', phones: ['+65 9123 4567', '+65 6123 4567'], emails: ['TAN@acme.sg', 'sales@acme.sg'], website: 'acme.sg' };
+  assert.deepEqual(mergeCardSides(front, back), {
+    full_name: 'Tan Wei Ming', organization: 'Acme', title: 'Director',
+    phones: ['+65 9123 4567', '+65 6123 4567'], emails: ['tan@acme.sg', 'sales@acme.sg'], website: 'acme.sg'
+  });
+});
+
+test('copy helpers: button within Telegram 256-char cap, code block escapes', () => {
+  assert.deepEqual(copyButton('Hi Tan!'), { text: '📋 Copy message', copy_text: { text: 'Hi Tan!' } });
+  assert.equal(copyButton('x'.repeat(257)), null);
+  assert.equal(copyButton(''), null);
+  assert.deepEqual(copyKeyboard('hello'), { inline_keyboard: [[{ text: '📋 Copy message', copy_text: { text: 'hello' } }]] });
+  assert.equal(copyKeyboard('x'.repeat(300)), undefined);
+  assert.equal(codeBlock('a <b> & "c"'), '<pre>a &lt;b&gt; &amp; &quot;c&quot;</pre>');
+  assert.equal(greetingText('Tan Wei Ming'), 'Hi Tan, great meeting you — this is Julian!');
+  assert.equal(greetingText(''), 'Hi, great meeting you!');
+});
+
+test('googleContactUrl builds the Contacts web link from a resourceName', () => {
+  assert.equal(googleContactUrl('people/c123456789'), 'https://contacts.google.com/person/c123456789');
+  assert.equal(googleContactUrl('c123'), 'https://contacts.google.com/person/c123');
+  assert.equal(googleContactUrl(null), null);
+  assert.equal(googleContactUrl(''), null);
+  const out = formatContact({ id: 7, full_name: 'Tan', google_resource_name: 'people/c42' }, NOW);
+  assert.ok(out.includes('<a href="https://contacts.google.com/person/c42">Open in Contacts</a>'));
+});
+
+test('formatCardSummary never iterates a jsonb string character by character', () => {
+  const out = formatCardSummary({ full_name: 'Tan Wei Ming', phones: '[]', emails: '["a@b.sg"]' });
+  assert.ok(!out.includes('📞 ['));
+  assert.ok(out.includes('✉️ a@b.sg'));
+});
 
 const NOW = new Date('2026-11-14T01:00:00Z');
 const days = (n) => new Date(NOW.getTime() + n * 86400000);
@@ -106,7 +156,25 @@ test('formatIntel only links https URLs', () => {
 test('Google person body', () => {
   const body = personBody({ full_name: 'Tan Wei Ming', organization: 'Acme', phones: ['+651'], emails: ['a@b.sg'], website: 'acme.sg' });
   assert.deepEqual(body.names, [{ givenName: 'Tan Wei', familyName: 'Ming' }]);
-  assert.deepEqual(body.organizations, [{ name: 'Acme', title: '' }]);
+  assert.deepEqual(body.organizations, [{ name: 'Acme' }]); // empty fields omitted, not sent as ''
   assert.deepEqual(body.phoneNumbers, [{ value: '+651' }]);
+  assert.deepEqual(body.urls, [{ value: 'https://acme.sg' }]); // bare domains gain a scheme
   assert.equal(body.addresses, undefined);
+});
+
+test('Google person body: title-only org, junk website and bad emails are dropped, not sent', () => {
+  const body = personBody({ full_name: 'Treacious Lim', title: 'Co-Founder & Director', emails: ['sales@customtrea.com', 'not-an-email'], website: 'shopwith-trea.com' });
+  assert.deepEqual(body.organizations, [{ title: 'Co-Founder & Director' }]);
+  assert.deepEqual(body.emailAddresses, [{ value: 'sales@customtrea.com' }]);
+  assert.deepEqual(body.urls, [{ value: 'https://shopwith-trea.com' }]);
+  assert.equal(personBody({ full_name: 'X', website: 'not a url' }).urls, undefined);
+});
+
+test('looksLikeContactText: contact signals pass, plain chat does not', () => {
+  for (const t of ['Tan Wei Ming, CTO, +65 9123 4567', 'tan@acme.sg', 'Tan Wei Ming www.acme.sg', 'Tan Wei Ming\nCTO, Acme', '9123 4567 Tan', 'linkedin.com/in/tan']) {
+    assert.equal(looksLikeContactText(t), true, t);
+  }
+  for (const t of ['just chatting', 'thanks!', '', '   ', 'meet at 3pm on the 12th', 'call 1234']) {
+    assert.equal(looksLikeContactText(t), false, t);
+  }
 });
